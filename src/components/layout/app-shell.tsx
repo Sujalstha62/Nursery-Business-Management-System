@@ -1,6 +1,7 @@
 "use client";
 
 import Link from "next/link";
+import { LogoutButton } from "@/components/auth/logout-button";
 
 const navigation = [
   ["Dashboard", "/dashboard"],
@@ -46,11 +47,7 @@ export function AppShell({
         <header className="flex h-16 items-center justify-between border-b border-emerald-100 bg-white px-4 sm:px-6">
           <p className="text-sm text-stone-600">{email ?? "Not signed in"}</p>
           {email ? (
-            <form action="/auth/logout" method="post">
-              <button className="rounded-lg border border-stone-300 px-3 py-2 text-sm font-medium text-stone-700 hover:bg-stone-50" type="submit">
-                Sign out
-              </button>
-            </form>
+            <LogoutButton />
           ) : null}
         </header>
         <main className="p-4 sm:p-6 lg:p-8">{children}</main>

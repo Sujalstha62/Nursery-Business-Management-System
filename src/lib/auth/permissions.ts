@@ -1,4 +1,4 @@
-import { prisma } from "@/lib/prisma";
+import type { AuthContext } from "@/lib/auth/context";
 
 export type PermissionKey =
   | "purchases.view"
@@ -12,32 +12,10 @@ export type PermissionKey =
   | "stock.adjust"
   | "reports.view";
 
-export async function getUserPermissions(userId: string, businessId: string) {
-  const assignments = await prisma.userRole.findMany({
-    where: { userId, businessId },
-    select: {
-      role: {
-        select: {
-          rolePermissions: {
-            select: { permission: { select: { key: true } } },
-          },
-        },
-      },
-    },
-  });
-
-  return new Set(
-    assignments.flatMap((assignment) =>
-      assignment.role.rolePermissions.map(({ permission }) => permission.key),
-    ),
-  );
+export function getUserPermissions(context: AuthContext) {
+  return context.permissions;
 }
 
-export async function hasPermission(
-  userId: string,
-  businessId: string,
-  permission: PermissionKey,
-) {
-  const permissions = await getUserPermissions(userId, businessId);
-  return permissions.has(permission);
+export function hasPermission(context: AuthContext, permission: PermissionKey) {
+  return context.permissions.has(permission);
 }

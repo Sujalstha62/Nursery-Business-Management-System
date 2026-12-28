@@ -11,6 +11,12 @@ export default async function LoginPage({
       ? "The email or password is incorrect."
       : params.error === "invalid"
         ? "Enter a valid email and a password of at least 8 characters."
+        : params.error === "config"
+          ? "Authentication is not configured. Contact an administrator."
+          : params.error === "account"
+            ? "This account is not authorised to access the application."
+            : params.error === "inactive"
+              ? "This account is inactive."
         : null;
 
   return (

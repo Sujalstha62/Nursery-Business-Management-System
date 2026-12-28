@@ -55,6 +55,7 @@ model Branch {
 
   @@unique([businessId, code])
   @@index([businessId, isActive])
+  @@unique([businessId, id])
   @@map("branches")
 }
 
@@ -74,6 +75,7 @@ model UserProfile {
   auditLogs AuditLog[]
 
   @@index([businessId, isActive])
+  @@unique([businessId, id])
   @@map("user_profiles")
 }
 
@@ -93,6 +95,7 @@ model Role {
 
   @@unique([businessId, key])
   @@index([businessId, isSystem])
+  @@unique([businessId, id])
   @@map("roles")
 }
 
@@ -110,6 +113,7 @@ model Permission {
 
   @@unique([businessId, key])
   @@index([businessId])
+  @@unique([businessId, id])
   @@map("permissions")
 }
 
@@ -121,8 +125,8 @@ model RolePermission {
   createdAt    DateTime @default(now()) @map("created_at")
 
   business   Business   @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  role       Role       @relation(fields: [roleId], references: [id], onDelete: Cascade)
-  permission Permission @relation(fields: [permissionId], references: [id], onDelete: Cascade)
+  role       Role       @relation(fields: [businessId, roleId], references: [businessId, id], onDelete: Cascade)
+  permission Permission @relation(fields: [businessId, permissionId], references: [businessId, id], onDelete: Cascade)
 
   @@unique([roleId, permissionId])
   @@index([businessId, roleId])
@@ -137,8 +141,8 @@ model UserRole {
   roleId     String   @map("role_id") @db.Uuid
   createdAt  DateTime @default(now()) @map("created_at")
 
-  user UserProfile @relation(fields: [userId], references: [id], onDelete: Cascade)
-  role Role        @relation(fields: [roleId], references: [id], onDelete: Cascade)
+  user UserProfile @relation(fields: [businessId, userId], references: [businessId, id], onDelete: Cascade)
+  role Role        @relation(fields: [businessId, roleId], references: [businessId, id], onDelete: Cascade)
 
   @@unique([businessId, userId, roleId])
   @@index([businessId, userId])
@@ -153,8 +157,8 @@ model UserBranchAssignment {
   createdAt  DateTime @default(now()) @map("created_at")
 
   business Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  user     UserProfile @relation(fields: [userId], references: [id], onDelete: Cascade)
-  branch   Branch      @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  user     UserProfile @relation(fields: [businessId, userId], references: [businessId, id], onDelete: Cascade)
+  branch   Branch      @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Cascade)
 
   @@unique([businessId, userId, branchId])
   @@index([businessId, branchId])
@@ -174,8 +178,8 @@ model AuditLog {
   createdAt  DateTime @default(now()) @map("created_at")
 
   business Business     @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  branch   Branch?      @relation(fields: [branchId], references: [id], onDelete: SetNull)
-  actor    UserProfile? @relation(fields: [actorId], references: [id], onDelete: SetNull)
+  branch   Branch?      @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  actor    UserProfile? @relation(fields: [businessId, actorId], references: [businessId, id], onDelete: Restrict)
 
   @@index([businessId, createdAt])
   @@index([businessId, entityType, entityId])
@@ -192,7 +196,7 @@ model ApplicationSetting {
   updatedAt  DateTime @updatedAt @map("updated_at")
 
   business Business @relation(fields: [businessId], references: [id], onDelete: Cascade)
-  branch   Branch?  @relation(fields: [branchId], references: [id], onDelete: Cascade)
+  branch   Branch?  @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Cascade)
 
   @@index([businessId, branchId])
   @@index([businessId, key])

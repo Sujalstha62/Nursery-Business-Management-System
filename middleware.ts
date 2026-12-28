@@ -4,7 +4,12 @@ import { createServerClient } from "@supabase/ssr";
 export async function middleware(request: NextRequest) {
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
-  if (!url || !key) return NextResponse.next();
+  if (!url || !key) {
+    return new NextResponse(
+      "Authentication is not configured. The application cannot safely continue.",
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
 
   const response = NextResponse.next({ request: { headers: request.headers } });
   const supabase = createServerClient(url, key, {

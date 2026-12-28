@@ -1,39 +1,41 @@
 import { AppShell } from "@/components/layout/app-shell";
-import { createSupabaseServerClient } from "@/lib/supabase/server";
 import { prisma } from "@/lib/prisma";
+import { redirect } from "next/navigation";
+import {
+  InactiveAccountError,
+  MissingProfileError,
+  requireAuthContext,
+  UnauthenticatedError,
+} from "@/lib/auth/context";
 
 export default async function DashboardPage() {
-  let email: string | null = null;
-  let businessName = "The Evergreen Nursery";
-  let branchCount = 2;
-
+  let context;
   try {
-    const supabase = await createSupabaseServerClient();
-    const { data } = await supabase.auth.getUser();
-    email = data.user?.email ?? null;
-    if (data.user) {
-      const profile = await prisma.userProfile.findUnique({
-        where: { id: data.user.id },
-        include: { business: { include: { branches: true } } },
-      });
-      if (profile) {
-        businessName = profile.business.name;
-        branchCount = profile.business.branches.length;
-      }
-    }
-  } catch {
-    email = null;
+    context = await requireAuthContext();
+  } catch (error) {
+    if (error instanceof MissingProfileError) redirect("/login?error=account");
+    if (error instanceof InactiveAccountError) redirect("/login?error=inactive");
+    if (error instanceof UnauthenticatedError) redirect("/login");
+    redirect("/login?error=config");
   }
 
+  const assignedBranches = await prisma.branch.findMany({
+    where: {
+      businessId: context.businessId,
+      id: { in: [...context.branchIds] },
+      isActive: true,
+    },
+  });
+
   return (
-    <AppShell email={email}>
+    <AppShell email={context.email}>
       <div className="mx-auto max-w-5xl">
-        <p className="text-sm font-medium text-emerald-700">{businessName}</p>
+        <p className="text-sm font-medium text-emerald-700">{context.businessName}</p>
         <h1 className="mt-1 text-2xl font-semibold text-stone-950">Dashboard</h1>
         <div className="mt-6 grid gap-4 sm:grid-cols-2">
           <section className="rounded-xl border border-emerald-100 bg-white p-5">
             <p className="text-sm text-stone-600">Branches configured</p>
-            <p className="mt-2 text-3xl font-semibold text-stone-950">{branchCount}</p>
+            <p className="mt-2 text-3xl font-semibold text-stone-950">{assignedBranches.length}</p>
           </section>
           <section className="rounded-xl border border-emerald-100 bg-white p-5">
             <p className="text-sm text-stone-600">Regional setup</p>

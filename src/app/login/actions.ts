@@ -11,9 +11,16 @@ export async function login(formData: FormData) {
   });
   if (!parsed.success) redirect("/login?error=invalid");
 
-  const supabase = await createSupabaseServerClient();
-  const { error } = await supabase.auth.signInWithPassword(parsed.data);
-  if (error) redirect("/login?error=credentials");
+  try {
+    const supabase = await createSupabaseServerClient();
+    const { error } = await supabase.auth.signInWithPassword(parsed.data);
+    if (error) redirect("/login?error=credentials");
+  } catch (error) {
+    if (error instanceof Error && error.message === "MISSING_SUPABASE_CONFIGURATION") {
+      redirect("/login?error=config");
+    }
+    redirect("/login?error=credentials");
+  }
 
   redirect("/dashboard");
 }
