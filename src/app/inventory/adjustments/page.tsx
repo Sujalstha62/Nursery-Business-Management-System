@@ -7,7 +7,13 @@ import { prisma } from "@/lib/prisma";
 import { formatDateTime } from "@/lib/regional";
 import { findAccessibleBranches } from "@/lib/tenant-db";
 
-export default async function AdjustmentsPage() {
+export default async function AdjustmentsPage({
+  searchParams,
+}: {
+  searchParams: Promise<Record<string, string | string[] | undefined>>;
+}) {
+  const params = await searchParams;
+  const error = typeof params.error === "string" ? params.error : "";
   const context = await requireInventoryPageContext(["inventory.adjust", "inventory.adjust.approve"]);
   const canRequest = context.permissions.has("inventory.adjust");
   const canApprove = context.permissions.has("inventory.adjust.approve");
@@ -48,6 +54,13 @@ export default async function AdjustmentsPage() {
           <h1 className="mt-1 text-2xl font-semibold text-stone-950">Stock Adjustments</h1>
           <p className="mt-1 text-sm text-stone-600">Adjustment requests are applied only after an authorised approval.</p>
         </header>
+        {error ? (
+          <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
+            {error === "direction"
+              ? "Loss reasons can only decrease stock. Increases require a stocktaking or other correction reason."
+              : "Check the adjustment quantity and provide a custom explanation when using Other."}
+          </p>
+        ) : null}
 
         {canRequest ? (
           <section className="rounded-xl border border-emerald-100 bg-white p-5">
@@ -64,12 +77,12 @@ export default async function AdjustmentsPage() {
                 Adjustment
                 <select name="direction" required className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-normal">
                   <option value="decrease">Decrease stock</option>
-                  <option value="increase">Increase stock (approval required)</option>
+                  <option value="increase">Increase stock (stocktaking / other correction only)</option>
                 </select>
               </label>
               <label className="block text-sm font-medium text-stone-700">
                 Quantity
-                <input name="quantity" type="number" min="0.001" step="0.001" required className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 font-normal" />
+                <input name="quantity" type="number" min="1" step="1" required className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 font-normal" />
               </label>
               <label className="block text-sm font-medium text-stone-700">
                 Reason

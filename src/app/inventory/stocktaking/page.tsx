@@ -81,7 +81,7 @@ export default async function StocktakingPage({ searchParams }: { searchParams: 
           ) : sessions.map((session) => {
             const isOpen = session.status === "PENDING" && !session.submittedAt;
             const awaitingApproval = session.status === "PENDING" && Boolean(session.submittedAt);
-            const discrepancies = session.lines.filter((line) => line.difference && !line.difference.isZero());
+            const discrepancies = session.lines.filter((line) => line.difference !== null && line.difference !== 0);
             return (
               <article key={session.id} className="rounded-xl border border-stone-200 bg-white p-4 sm:p-5">
                 <div className="flex flex-wrap items-start justify-between gap-3">

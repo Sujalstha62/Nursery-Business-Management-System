@@ -119,7 +119,7 @@ export function WarehouseTable({
                               <input type="hidden" name="branchId" value={row.branchId} />
                               <input type="hidden" name="variantId" value={row.variantId} />
                               <label className="sr-only" htmlFor={`threshold-${row.variantId}-${row.branchId}`}>Low stock threshold</label>
-                              <input id={`threshold-${row.variantId}-${row.branchId}`} name="threshold" type="number" min="0" step="0.001" defaultValue={row.threshold} className="w-24 rounded border border-stone-300 px-2 py-1" />
+                              <input id={`threshold-${row.variantId}-${row.branchId}`} name="threshold" type="number" min="0" step="1" defaultValue={row.threshold} className="w-24 rounded border border-stone-300 px-2 py-1" />
                               <button className="rounded border border-stone-300 px-2 py-1 text-xs font-semibold">Save</button>
                             </form>
                           </td>

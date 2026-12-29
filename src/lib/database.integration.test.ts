@@ -2,7 +2,9 @@ import { randomUUID } from "node:crypto";
 import { Prisma, PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { writeAuditLog } from "@/lib/audit";
+import { recordVariantPriceChange } from "@/lib/catalogue/price-history";
 import { applyInventoryMovement } from "@/lib/inventory/service";
+import { InventoryIdempotencyConflictError } from "@/lib/inventory/movement-idempotency";
 import type { AuthContext } from "@/lib/auth/context";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -127,6 +129,234 @@ describe.skipIf(!enabled)("PostgreSQL security integration", () => {
     })).rejects.toThrow();
   });
 
+  it("records immutable selling-price changes and rejects cross-business history", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const first = await createFixture();
+    const second = await createFixture();
+    const firstCategory = await db.productCategory.create({
+      data: { businessId: first.business.id, name: `Price category ${randomUUID()}` },
+    });
+    const secondCategory = await db.productCategory.create({
+      data: { businessId: second.business.id, name: `Price category ${randomUUID()}` },
+    });
+    const secondProduct = await db.product.create({
+      data: {
+        businessId: second.business.id,
+        categoryId: secondCategory.id,
+        name: "Other tenant product",
+      },
+    });
+    const secondVariant = await db.productVariant.create({
+      data: {
+        businessId: second.business.id,
+        productId: secondProduct.id,
+        sku: `price-${randomUUID()}`,
+        name: "Other tenant variant",
+      },
+    });
+    await expect(db.variantPriceHistory.create({
+      data: {
+        businessId: first.business.id,
+        productId: secondProduct.id,
+        variantId: secondVariant.id,
+        actorId: first.userId,
+        previousSellingPrice: new Prisma.Decimal(1),
+        newSellingPrice: new Prisma.Decimal(2),
+      },
+    })).rejects.toThrow();
+
+    const context: AuthContext = {
+      userId: first.userId,
+      email: null,
+      businessId: first.business.id,
+      businessName: first.business.name,
+      branchIds: new Set([first.branch.id]),
+      permissions: new Set(["products.price.change"]),
+    };
+    await expect(db.$transaction(async (tx) => {
+      const product = await tx.product.create({
+        data: {
+          businessId: first.business.id,
+          categoryId: firstCategory.id,
+          name: "Price history product",
+        },
+      });
+      const variant = await tx.productVariant.create({
+        data: {
+          businessId: first.business.id,
+          productId: product.id,
+          sku: `history-${randomUUID()}`,
+          name: "One",
+          sellingPrice: new Prisma.Decimal(10),
+        },
+      });
+      let currentPrice = variant.sellingPrice;
+      for (const nextPrice of [12, 15]) {
+        await tx.productVariant.update({
+          where: { id: variant.id },
+          data: { sellingPrice: new Prisma.Decimal(nextPrice) },
+        });
+        await recordVariantPriceChange(tx, context, {
+          productId: product.id,
+          variantId: variant.id,
+          previousPrice: currentPrice,
+          newPrice: new Prisma.Decimal(nextPrice),
+          reason: `Adjustment to ${nextPrice}`,
+        });
+        currentPrice = new Prisma.Decimal(nextPrice);
+      }
+      const history = await tx.variantPriceHistory.findMany({
+        where: { businessId: first.business.id, variantId: variant.id },
+        orderBy: { effectiveAt: "asc" },
+      });
+      expect(history.map(({ previousSellingPrice, newSellingPrice }) => [
+        previousSellingPrice.toString(),
+        newSellingPrice.toString(),
+      ])).toEqual([["10", "12"], ["12", "15"]]);
+      expect(history.every(({ actorId, businessId }) =>
+        actorId === first.userId && businessId === first.business.id,
+      )).toBe(true);
+      expect(history[0].effectiveAt).toBeInstanceOf(Date);
+      expect(history.map(({ reason }) => reason)).toEqual(["Adjustment to 12", "Adjustment to 15"]);
+      expect(await tx.auditLog.count({
+        where: { businessId: first.business.id, entityId: variant.id, action: "products.price.change" },
+      })).toBe(2);
+      await expect(recordVariantPriceChange(tx, {
+        ...context,
+        permissions: new Set(),
+      }, {
+        productId: product.id,
+        variantId: variant.id,
+        previousPrice: currentPrice,
+        newPrice: new Prisma.Decimal(20),
+      })).rejects.toThrow();
+      throw new Error("rollback price history assertions");
+    })).rejects.toThrow("rollback price history assertions");
+  });
+
+  it("stores category attributes and rejects cross-tenant attribute values", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const first = await createFixture();
+    const second = await createFixture();
+    const firstCategory = await db.productCategory.create({
+      data: { businessId: first.business.id, name: `Attribute category ${randomUUID()}` },
+    });
+    const secondCategory = await db.productCategory.create({
+      data: { businessId: second.business.id, name: `Attribute category ${randomUUID()}` },
+    });
+    const firstProduct = await db.product.create({
+      data: {
+        businessId: first.business.id,
+        categoryId: firstCategory.id,
+        name: "Attributed product",
+      },
+    });
+    const secondProduct = await db.product.create({
+      data: {
+        businessId: second.business.id,
+        categoryId: secondCategory.id,
+        name: "Foreign attributed product",
+      },
+    });
+    const definition = await db.productAttributeDefinition.create({
+      data: {
+        businessId: first.business.id,
+        categoryId: firstCategory.id,
+        key: "colour",
+        label: "Colour",
+        valueType: "OPTION",
+        options: ["Red", "White"],
+        scope: "PRODUCT",
+      },
+    });
+    await db.productAttributeValue.create({
+      data: {
+        businessId: first.business.id,
+        categoryId: firstCategory.id,
+        productId: firstProduct.id,
+        definitionId: definition.id,
+        value: "Red",
+      },
+    });
+    await expect(db.productAttributeValue.create({
+      data: {
+        businessId: first.business.id,
+        categoryId: firstCategory.id,
+        productId: secondProduct.id,
+        definitionId: definition.id,
+        value: "White",
+      },
+    })).rejects.toThrow();
+  });
+
+  it("returns exact movement replays and rejects idempotency-key conflicts", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const fixture = await createFixture();
+    const secondBranch = await db.branch.create({
+      data: { businessId: fixture.business.id, name: "Second branch", code: "T2", type: "RETAIL" },
+    });
+    const category = await db.productCategory.create({
+      data: { businessId: fixture.business.id, name: `Replay category ${randomUUID()}` },
+    });
+    const product = await db.product.create({
+      data: {
+        businessId: fixture.business.id,
+        categoryId: category.id,
+        name: "Replay product",
+      },
+    });
+    const variants = await Promise.all(["One", "Two"].map((name) => db.productVariant.create({
+      data: {
+        businessId: fixture.business.id,
+        productId: product.id,
+        sku: `replay-${randomUUID()}`,
+        name,
+      },
+    })));
+    const context: AuthContext = {
+      userId: fixture.userId,
+      email: null,
+      businessId: fixture.business.id,
+      businessName: fixture.business.name,
+      branchIds: new Set([fixture.branch.id, secondBranch.id]),
+      permissions: new Set(),
+    };
+    const movementRequest = {
+      branchId: fixture.branch.id,
+      productId: product.id,
+      variantId: variants[0].id,
+      type: "INTERNAL_PRODUCTION" as const,
+      quantityChange: 2,
+      reason: "Integration replay",
+      sourceType: "test",
+      sourceId: randomUUID(),
+      idempotencyKey: randomUUID(),
+      originalAt: new Date("2026-12-29T00:00:00.000Z"),
+    };
+    await expect(db.$transaction(async (tx) => {
+      const original = await applyInventoryMovement(tx, context, movementRequest);
+      const replay = await applyInventoryMovement(tx, context, movementRequest);
+      expect(replay.id).toBe(original.id);
+      await expect(applyInventoryMovement(tx, context, {
+        ...movementRequest,
+        quantityChange: 3,
+      })).rejects.toThrow(InventoryIdempotencyConflictError);
+      await expect(applyInventoryMovement(tx, context, {
+        ...movementRequest,
+        variantId: variants[1].id,
+      })).rejects.toThrow(InventoryIdempotencyConflictError);
+      await expect(applyInventoryMovement(tx, context, {
+        ...movementRequest,
+        branchId: secondBranch.id,
+      })).rejects.toThrow(InventoryIdempotencyConflictError);
+      await expect(applyInventoryMovement(tx, context, {
+        ...movementRequest,
+        sourceId: randomUUID(),
+      })).rejects.toThrow(InventoryIdempotencyConflictError);
+      throw new Error("rollback movement replay assertions");
+    })).rejects.toThrow("rollback movement replay assertions");
+  });
+
   it("rolls back inventory balance, movement, and audit together", async () => {
     if (!db) throw new Error("Database integration tests are disabled.");
     const fixture = await createFixture();
@@ -164,7 +394,7 @@ describe.skipIf(!enabled)("PostgreSQL security integration", () => {
         productId: product.id,
         variantId: variant.id,
         type: "INTERNAL_PRODUCTION",
-        quantityChange: new Prisma.Decimal(4),
+        quantityChange: 4,
         reason: "Integration rollback",
         sourceType: "test",
         sourceId,
@@ -196,7 +426,7 @@ describe.skipIf(!enabled)("PostgreSQL security integration", () => {
           variantId: variant.id,
         },
       },
-      data: { quantity: new Prisma.Decimal(1) },
+      data: { quantity: 1 },
     })).rejects.toThrow();
   });
 

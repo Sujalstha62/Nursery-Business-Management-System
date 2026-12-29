@@ -1,7 +1,8 @@
 import { AppShell } from "@/components/layout/app-shell";
 import { ImageUploadField } from "@/components/inventory/image-upload-field";
+import { CategoryAttributeFields } from "@/components/inventory/category-attribute-fields";
 import { Prisma } from "@prisma/client";
-import { createProduct, createVariant, saveCategory, setProductActive, setVariantActive, updateProduct, updateVariant } from "@/app/inventory/catalogue-actions";
+import { createProduct, createVariant, saveAttributeDefinition, saveCategory, setProductActive, setVariantActive, updateProduct, updateVariant } from "@/app/inventory/catalogue-actions";
 import { requireInventoryPageContext } from "@/lib/inventory/page-access";
 import { prisma } from "@/lib/prisma";
 import { formatCurrency } from "@/lib/regional";
@@ -38,27 +39,6 @@ function Field({
   );
 }
 
-function CategorySelect({
-  categories,
-  name = "categoryId",
-  value,
-}: {
-  categories: Array<{ id: string; name: string }>;
-  name?: string;
-  value?: string;
-}) {
-  return (
-    <label className="block text-sm font-medium text-stone-700">
-      Category
-      <select name={name} defaultValue={value ?? ""} required
-        className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 text-sm font-normal">
-        <option value="" disabled>Select a category</option>
-        {categories.map((category) => <option key={category.id} value={category.id}>{category.name}</option>)}
-      </select>
-    </label>
-  );
-}
-
 export default async function ProductsPage({ searchParams }: { searchParams: SearchParams }) {
   const context = await requireInventoryPageContext("products.view");
   const params = await searchParams;
@@ -71,12 +51,15 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
   const canCreate = context.permissions.has("products.create");
   const canEdit = context.permissions.has("products.edit");
   const canManageCategories = context.permissions.has("products.manage_categories");
+  const canChangePrice = context.permissions.has("products.price.change");
+  const canChangeCost = context.permissions.has("products.cost.change");
   const canSeeCost = context.permissions.has("inventory.view_cost");
   const canSeePrice = context.permissions.has("products.view_price");
 
   const [categories, total, products] = await Promise.all([
     prisma.productCategory.findMany({
       where: { businessId: context.businessId },
+      include: { attributeDefinitions: { orderBy: { label: "asc" } } },
       orderBy: { name: "asc" },
     }),
     prisma.product.count({
@@ -106,6 +89,10 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
       },
       include: {
         category: { select: { name: true } },
+        attributeValues: {
+          include: { definition: { select: { label: true } } },
+          orderBy: { definition: { label: "asc" } },
+        },
         variants: {
           orderBy: { createdAt: "asc" },
           select: {
@@ -117,6 +104,10 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
             isActive: true,
             description: true,
             imageUrl: true,
+            attributeValues: {
+              include: { definition: { select: { label: true } } },
+              orderBy: { definition: { label: "asc" } },
+            },
             ...(canSeeCost ? { purchaseCost: true } : {}),
             ...(canSeePrice ? { sellingPrice: true } : {}),
             balances: {
@@ -148,7 +139,13 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
         </header>
 
         {error ? <p role="alert" className="rounded-lg border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950">
-          {error === "duplicate" ? "That SKU or category name is already in use. Choose a unique value." : "Check the submitted category or product details and try again."}
+          {error === "duplicate"
+            ? "That SKU, category name, or attribute key is already in use. Choose a unique value."
+            : error === "attribute"
+              ? "Check the required attribute values and their configured types."
+              : error === "attribute-definition"
+                ? "Check the attribute definition and its configured options."
+                : "Check the submitted category or product details and try again."}
         </p> : null}
 
         {canCreate ? (
@@ -156,14 +153,16 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
             <summary className="cursor-pointer font-semibold text-stone-900">Add a product</summary>
             <form action={createProduct} className="mt-4 grid gap-4 sm:grid-cols-2 lg:grid-cols-3">
               <Field label="Product name" name="name" required />
-              <CategorySelect categories={activeCategories} />
+              <CategoryAttributeFields categories={activeCategories} mode="both" idPrefix="new-product" />
               <Field label="Unit" name="unit" value="each" required />
-              {canEdit && canSeeCost ? (
-                <Field label="Purchase cost (optional, NPR)" name="purchaseCost" type="number" min="0" step="0.0001" />
+              {canChangeCost ? (
+                <Field label={`Purchase cost (optional, NPR)${canSeeCost ? "" : " — enter a value"}`} name="purchaseCost" type="number" min="0" step="0.0001" />
               ) : <input type="hidden" name="purchaseCost" value="" />}
-              {canEdit && canSeePrice ? (
-                <Field label="Selling price (NPR)" name="sellingPrice" type="number" min="0" step="0.0001" value="0" required />
+              {canChangePrice ? (
+                <Field label={`Selling price (NPR)${canSeePrice ? "" : " — enter a value"}`} name="sellingPrice" type="number" min="0" step="0.0001" value={canSeePrice ? "0" : ""} required />
               ) : <input type="hidden" name="sellingPrice" value="0" />}
+              {canChangePrice ? <Field label="Price-change reason (optional)" name="priceChangeReason" /> : null}
+              {canChangePrice ? <Field label="Price-change reason (optional)" name="priceChangeReason" /> : null}
               <ImageUploadField />
               <label className="block text-sm font-medium text-stone-700 sm:col-span-2">
                 Description
@@ -189,15 +188,85 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
             </form>
             <div className="mt-4 space-y-3">
               {categories.map((category) => (
-                <form key={category.id} action={saveCategory} className="grid gap-3 rounded-lg border border-stone-100 p-3 sm:grid-cols-[1fr_2fr_auto_auto]">
-                  <input type="hidden" name="id" value={category.id} />
-                  <Field label="Name" name="name" value={category.name} required />
-                  <Field label="Description" name="description" value={category.description ?? ""} />
-                  <label className="flex items-end gap-2 pb-2 text-sm text-stone-700">
-                    <input type="checkbox" name="isActive" defaultChecked={category.isActive} /> Active
-                  </label>
-                  <button className="rounded-lg border border-stone-300 px-4 py-2 text-sm font-semibold text-stone-800">Save</button>
-                </form>
+                <div key={category.id} className="space-y-3 rounded-lg border border-stone-100 p-3">
+                  <form action={saveCategory} className="grid gap-3 sm:grid-cols-[1fr_2fr_auto_auto]">
+                    <input type="hidden" name="id" value={category.id} />
+                    <Field label="Name" name="name" value={category.name} required />
+                    <Field label="Description" name="description" value={category.description ?? ""} />
+                    <label className="flex items-end gap-2 pb-2 text-sm text-stone-700">
+                      <input type="checkbox" name="isActive" defaultChecked={category.isActive} /> Active
+                    </label>
+                    <button className="rounded-lg border border-stone-300 px-4 py-2 text-sm font-semibold text-stone-800">Save</button>
+                  </form>
+                  <details>
+                    <summary className="cursor-pointer text-sm font-semibold text-stone-800">
+                      Category attributes ({category.attributeDefinitions.length})
+                    </summary>
+                    <form action={saveAttributeDefinition} className="mt-3 grid gap-3 rounded-lg bg-stone-50 p-3 sm:grid-cols-2 lg:grid-cols-4">
+                      <input type="hidden" name="categoryId" value={category.id} />
+                      <Field label="Key (lowercase, e.g. pot_size)" name="key" required />
+                      <Field label="Attribute label" name="label" required />
+                      <label className="block text-sm font-medium text-stone-700">
+                        Value type
+                        <select name="valueType" defaultValue="TEXT" className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-normal">
+                          <option value="TEXT">Text</option><option value="NUMBER">Number</option>
+                          <option value="BOOLEAN">Yes / no</option><option value="OPTION">Predefined options</option>
+                        </select>
+                      </label>
+                      <label className="block text-sm font-medium text-stone-700">
+                        Applies to
+                        <select name="scope" defaultValue="BOTH" className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-normal">
+                          <option value="PRODUCT">Product</option><option value="VARIANT">Variant</option><option value="BOTH">Product and variant</option>
+                        </select>
+                      </label>
+                      <label className="block text-sm font-medium text-stone-700 sm:col-span-2">
+                        Options (one per line; for predefined options)
+                        <textarea name="options" rows={2} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 font-normal" />
+                      </label>
+                      <label className="flex items-center gap-2 text-sm text-stone-700">
+                        <input type="checkbox" name="isRequired" /> Required
+                      </label>
+                      <input type="hidden" name="isActive" value="on" />
+                      <button className="rounded-lg border border-emerald-700 px-3 py-2 text-sm font-semibold text-emerald-900">
+                        Add attribute
+                      </button>
+                    </form>
+                    <div className="mt-3 space-y-2">
+                      {category.attributeDefinitions.map((definition) => (
+                        <form key={definition.id} action={saveAttributeDefinition} className="grid gap-2 rounded-lg border border-stone-100 p-3 sm:grid-cols-2 lg:grid-cols-4">
+                          <input type="hidden" name="id" value={definition.id} />
+                          <input type="hidden" name="categoryId" value={category.id} />
+                          <Field label="Key" name="key" value={definition.key} required />
+                          <Field label="Label" name="label" value={definition.label} required />
+                          <label className="block text-sm font-medium text-stone-700">
+                            Value type
+                            <select name="valueType" defaultValue={definition.valueType} className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-normal">
+                              <option value="TEXT">Text</option><option value="NUMBER">Number</option>
+                              <option value="BOOLEAN">Yes / no</option><option value="OPTION">Predefined options</option>
+                            </select>
+                          </label>
+                          <label className="block text-sm font-medium text-stone-700">
+                            Applies to
+                            <select name="scope" defaultValue={definition.scope} className="mt-1 w-full rounded-lg border border-stone-300 bg-white px-3 py-2 font-normal">
+                              <option value="PRODUCT">Product</option><option value="VARIANT">Variant</option><option value="BOTH">Product and variant</option>
+                            </select>
+                          </label>
+                          <label className="block text-sm font-medium text-stone-700 sm:col-span-2">
+                            Options (one per line)
+                            <textarea name="options" rows={2} defaultValue={definition.options.join("\n")} className="mt-1 w-full rounded-lg border border-stone-300 px-3 py-2 font-normal" />
+                          </label>
+                          <label className="flex items-center gap-2 text-sm text-stone-700">
+                            <input type="checkbox" name="isRequired" defaultChecked={definition.isRequired} /> Required
+                          </label>
+                          <label className="flex items-center gap-2 text-sm text-stone-700">
+                            <input type="checkbox" name="isActive" defaultChecked={definition.isActive} /> Active
+                          </label>
+                          <button className="rounded-lg border border-stone-300 px-3 py-2 text-sm font-semibold">Save attribute</button>
+                        </form>
+                      ))}
+                    </div>
+                  </details>
+                </div>
               ))}
             </div>
           </details>
@@ -242,13 +311,29 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
                 </span>
               </summary>
               <div className="mt-4 space-y-4 border-t border-stone-100 pt-4">
+                {product.attributeValues.length ? (
+                  <dl className="grid gap-2 sm:grid-cols-3">
+                    {product.attributeValues.map((attribute) => (
+                      <div key={attribute.id} className="rounded bg-stone-50 px-3 py-2 text-sm">
+                        <dt className="text-xs text-stone-500">{attribute.definition.label}</dt>
+                        <dd className="font-medium text-stone-800">{attribute.value}</dd>
+                      </div>
+                    ))}
+                  </dl>
+                ) : null}
                 {canEdit ? (
                   <details className="rounded-lg bg-stone-50 p-3">
                     <summary className="cursor-pointer text-sm font-semibold text-stone-800">Edit product</summary>
                     <form action={updateProduct} className="mt-3 grid gap-3 sm:grid-cols-2">
                       <input type="hidden" name="id" value={product.id} />
                       <Field label="Name" name="name" value={product.name} required />
-                      <CategorySelect categories={activeCategories} value={product.categoryId} />
+                      <CategoryAttributeFields
+                        categories={activeCategories}
+                        initialCategoryId={product.categoryId}
+                        initialValues={Object.fromEntries(product.attributeValues.map(({ definitionId, value }) => [definitionId, value]))}
+                        mode="product"
+                        idPrefix={`product-${product.id}`}
+                      />
                       <ImageUploadField initialUrl={product.imageUrl ?? ""} />
                       <Field label="Description" name="description" value={product.description ?? ""} />
                       <button className="rounded-lg border border-stone-300 px-4 py-2 text-sm font-semibold">Save product</button>
@@ -271,6 +356,13 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
                           <p className="font-medium text-stone-900">{variant.name}{variant.isDefault ? " · Default" : ""}</p>
                           <p className="text-xs text-stone-500">{variant.sku} · {variant.unit}{variant.isActive ? "" : " · Inactive"}</p>
                           {variant.imageUrl ? <a href={variant.imageUrl} target="_blank" rel="noreferrer" className="text-xs text-emerald-800 underline">View image</a> : null}
+                          {variant.attributeValues.length ? (
+                            <dl className="mt-2 flex flex-wrap gap-x-3 gap-y-1 text-xs text-stone-600">
+                              {variant.attributeValues.map((attribute) => (
+                                <div key={attribute.id}><dt className="inline font-medium">{attribute.definition.label}: </dt><dd className="inline">{attribute.value}</dd></div>
+                              ))}
+                            </dl>
+                          ) : null}
                         </div>
                         <div className="text-right text-sm text-stone-700">
                           {canSeeCost ? <p>Purchase cost: {variant.purchaseCost ? formatCurrency(Number(variant.purchaseCost)) : "Not recorded"}</p> : null}
@@ -285,22 +377,51 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
                           </p>
                         ))}
                       </div>
-                      {canEdit ? (
+                      {canEdit || canChangePrice || canChangeCost ? (
                         <details className="mt-3">
                           <summary className="cursor-pointer text-xs font-semibold text-stone-700">Edit variant</summary>
                           <form action={updateVariant} className="mt-3 grid gap-3 sm:grid-cols-2 lg:grid-cols-4">
                             <input type="hidden" name="id" value={variant.id} />
-                            <Field label="Variant name" name="name" value={variant.name} required />
-                            <Field label="SKU" name="sku" value={variant.sku} required />
-                            <Field label="Unit" name="unit" value={variant.unit} required />
-                            <ImageUploadField initialUrl={variant.imageUrl ?? ""} />
-                            {canEdit && canSeeCost ? (
-                              <Field label="Purchase cost (NPR)" name="purchaseCost" type="number" min="0" step="0.0001" value={variant.purchaseCost?.toString() ?? ""} />
+                            {canEdit ? (
+                              <>
+                                <Field label="Variant name" name="name" value={variant.name} required />
+                                <Field label="SKU" name="sku" value={variant.sku} required />
+                                <Field label="Unit" name="unit" value={variant.unit} required />
+                                <ImageUploadField initialUrl={variant.imageUrl ?? ""} />
+                                <Field label="Description" name="description" value={variant.description ?? ""} />
+                                <CategoryAttributeFields
+                                  categories={activeCategories}
+                                  initialCategoryId={product.categoryId}
+                                  initialValues={Object.fromEntries(variant.attributeValues.map(({ definitionId, value }) => [definitionId, value]))}
+                                  mode="variant"
+                                  idPrefix={`variant-${variant.id}`}
+                                  showCategorySelector={false}
+                                />
+                              </>
                             ) : null}
-                            {canEdit && canSeePrice ? (
-                              <Field label="Selling price (NPR)" name="sellingPrice" type="number" min="0" step="0.0001" value={variant.sellingPrice.toString()} required />
+                            {canChangeCost ? (
+                              <Field
+                                label={`Purchase cost (NPR)${canSeeCost ? "" : " — enter a value"}`}
+                                name="purchaseCost"
+                                type="number"
+                                min="0"
+                                step="0.0001"
+                                value={canSeeCost ? variant.purchaseCost?.toString() ?? "" : ""}
+                              />
                             ) : null}
-                            <Field label="Description" name="description" value={variant.description ?? ""} />
+                            {canChangePrice ? (
+                              <>
+                                <Field
+                                  label={`Selling price (NPR)${canSeePrice ? "" : " — enter a value"}`}
+                                  name="sellingPrice"
+                                  type="number"
+                                  min="0"
+                                  step="0.0001"
+                                  value={canSeePrice ? variant.sellingPrice.toString() : ""}
+                                />
+                                <Field label="Price-change reason (optional)" name="priceChangeReason" />
+                              </>
+                            ) : null}
                             <button className="self-end rounded-lg border border-stone-300 px-4 py-2 text-sm font-semibold">Save variant</button>
                           </form>
                           <form action={setVariantActive} className="mt-2">
@@ -323,12 +444,19 @@ export default async function ProductsPage({ searchParams }: { searchParams: Sea
                       <Field label="SKU (blank generates one)" name="sku" />
                       <Field label="Unit" name="unit" value="each" required />
                       <ImageUploadField />
-                      {canEdit && canSeeCost ? (
-                        <Field label="Purchase cost (NPR)" name="purchaseCost" type="number" min="0" step="0.0001" />
+                      {canChangeCost ? (
+                        <Field label={`Purchase cost (optional, NPR)${canSeeCost ? "" : " — enter a value"}`} name="purchaseCost" type="number" min="0" step="0.0001" />
                       ) : <input type="hidden" name="purchaseCost" value="" />}
-                      {canEdit && canSeePrice ? (
-                        <Field label="Selling price (NPR)" name="sellingPrice" type="number" min="0" step="0.0001" value="0" required />
+                      {canChangePrice ? (
+                        <Field label={`Selling price (NPR)${canSeePrice ? "" : " — enter a value"}`} name="sellingPrice" type="number" min="0" step="0.0001" value={canSeePrice ? "0" : ""} required />
                       ) : <input type="hidden" name="sellingPrice" value="0" />}
+                      <CategoryAttributeFields
+                        categories={activeCategories}
+                        initialCategoryId={product.categoryId}
+                        mode="variant"
+                        idPrefix={`new-variant-${product.id}`}
+                        showCategorySelector={false}
+                      />
                       <button className="self-end rounded-lg bg-emerald-800 px-4 py-2 text-sm font-semibold text-white">Add variant</button>
                     </form>
                   </details>

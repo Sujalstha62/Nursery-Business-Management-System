@@ -1,6 +1,5 @@
 "use server";
 
-import { randomUUID } from "node:crypto";
 import { InventoryMovementType, Prisma, type StockAdjustmentReason } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
@@ -12,10 +11,14 @@ import {
 } from "@/lib/auth/context";
 import { writeAuditLog } from "@/lib/audit";
 import { applyInventoryMovement } from "@/lib/inventory/service";
+import { adjustmentDirectionError } from "@/lib/inventory/adjustments";
+import { InventoryIdempotencyConflictError } from "@/lib/inventory/movement-idempotency";
+import { positiveWholeQuantitySchema, wholeQuantitySchema } from "@/lib/inventory/quantity-validation";
 import { withTenantTransaction } from "@/lib/tenant-db";
 
 const uuid = z.string().uuid();
-const quantity = z.string().regex(/^\d{1,10}(?:\.\d{1,3})?$/);
+const quantity = wholeQuantitySchema;
+const positiveQuantity = positiveWholeQuantitySchema;
 const money = z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/);
 const httpUrl = z.string().url().refine((input) => {
   try {
@@ -44,6 +47,8 @@ function adjustmentMovementType(reason: StockAdjustmentReason): InventoryMovemen
       return InventoryMovementType.ROTTEN;
     case "MISSING":
       return InventoryMovementType.MISSING;
+    case "UNSUITABLE_FOR_SALE":
+      return InventoryMovementType.UNSUITABLE_FOR_SALE;
     default:
       return InventoryMovementType.STOCK_ADJUSTMENT;
   }
@@ -96,7 +101,7 @@ export async function setLowStockThreshold(formData: FormData) {
       include: { variant: { select: { productId: true } } },
     });
     if (!balance) throw new Error("Inventory balance not found for this branch.");
-    const threshold = new Prisma.Decimal(parsed.data.threshold);
+    const threshold = Number(parsed.data.threshold);
     await tx.inventoryBalance.update({
       where: { id: balance.id },
       data: { lowStockThreshold: threshold },
@@ -141,6 +146,13 @@ export async function createStockAdjustment(formData: FormData) {
   if (parsed.data.reason === "OTHER" && !parsed.data.customReason) {
     redirect("/inventory/adjustments?error=reason");
   }
+  if (adjustmentDirectionError(
+    parsed.data.reason,
+    parsed.data.direction,
+    parsed.data.customReason,
+  )) {
+    redirect("/inventory/adjustments?error=direction");
+  }
   await withTenantTransaction(context, async (tx) => {
     const variant = await tx.productVariant.findFirst({
       where: {
@@ -153,8 +165,8 @@ export async function createStockAdjustment(formData: FormData) {
       select: { id: true },
     });
     if (!variant) throw new Error("Active product variant was not found.");
-    const signedQuantity = new Prisma.Decimal(parsed.data.quantity)
-      .mul(parsed.data.direction === "increase" ? 1 : -1);
+    const signedQuantity = Number(parsed.data.quantity)
+      * (parsed.data.direction === "increase" ? 1 : -1);
     const adjustment = await tx.stockAdjustment.create({
       data: {
         businessId: context.businessId,
@@ -227,7 +239,9 @@ export async function decideStockAdjustment(formData: FormData) {
       variantId: adjustment.variantId,
       type: adjustmentMovementType(adjustment.reason),
       quantityChange: adjustment.quantityChange,
-      reason: adjustment.customReason ?? adjustment.reason.toLowerCase().replaceAll("_", " "),
+      reason: adjustment.reason === "OTHER"
+        ? adjustment.customReason ?? "Other approved correction"
+        : adjustment.reason.toLowerCase().replaceAll("_", " "),
       sourceType: "stock_adjustment",
       sourceId: adjustment.id,
       idempotencyKey: `stock-adjustment:${adjustment.id}`,
@@ -291,7 +305,7 @@ export async function startStocktake(formData: FormData) {
         sessionId: session.id,
         productId: variant.productId,
         variantId: variant.id,
-        systemQuantity: balanceByVariant.get(variant.id) ?? new Prisma.Decimal(0),
+        systemQuantity: balanceByVariant.get(variant.id) ?? 0,
       })),
     });
     await writeAuditLog(context, {
@@ -354,9 +368,9 @@ export async function submitStocktake(formData: FormData) {
       const count = quantity.safeParse(value(formData, `counted:${line.id}`));
       const reason = value(formData, `reason:${line.id}`);
       if (!count.success) throw new Error("Enter a valid non-negative quantity for every item.");
-      const countedQuantity = new Prisma.Decimal(count.data);
-      const difference = countedQuantity.minus(line.systemQuantity);
-      if (!difference.isZero() && !reason) {
+      const countedQuantity = Number(count.data);
+      const difference = countedQuantity - line.systemQuantity;
+      if (difference !== 0 && !reason) {
         throw new Error("Add a reason for each stocktake discrepancy.");
       }
       return { line, countedQuantity, difference, reason };
@@ -384,7 +398,7 @@ export async function submitStocktake(formData: FormData) {
       branchId: session.branchId,
       metadata: {
         lineCount: counts.length,
-        discrepancyCount: counts.filter(({ difference }) => !difference.isZero()).length,
+        discrepancyCount: counts.filter(({ difference }) => difference !== 0).length,
       },
     }, tx);
   });
@@ -482,7 +496,7 @@ export async function decideStocktake(formData: FormData) {
       select: { variantId: true, quantity: true },
     });
     const currentByVariant = new Map(balances.map((balance) => [balance.variantId, balance.quantity]));
-    if (session.lines.some((line) => !currentByVariant.get(line.variantId)?.equals(line.systemQuantity))) {
+    if (session.lines.some((line) => currentByVariant.get(line.variantId) !== line.systemQuantity)) {
       await tx.stocktakeSession.update({
         where: { id: session.id },
         data: {
@@ -503,7 +517,7 @@ export async function decideStocktake(formData: FormData) {
       return;
     }
     for (const line of session.lines) {
-      if (!line.countedQuantity || line.difference?.isZero()) continue;
+      if (line.countedQuantity === null || line.difference === 0) continue;
       if (!line.difference) throw new Error("Stocktake discrepancy was not calculated.");
       await applyInventoryMovement(tx, context, {
         branchId: session.branchId,
@@ -545,7 +559,7 @@ export async function recordProduction(formData: FormData) {
     branchId: uuid,
     productId: uuid,
     variantId: uuid,
-    quantity: quantity.refine((item) => Number(item) > 0),
+    quantity: positiveQuantity,
     productionDate: z.string().date(),
     totalBatchCost: money.optional().or(z.literal("")),
     remarks: z.string().trim().max(1000).optional(),
@@ -564,25 +578,15 @@ export async function recordProduction(formData: FormData) {
   requireBranch(context, parsed.data.branchId);
 
   const productionDate = new Date(`${parsed.data.productionDate}T00:00:00.000Z`);
-  const quantityProduced = new Prisma.Decimal(parsed.data.quantity);
+  const quantityProduced = Number(parsed.data.quantity);
   const totalBatchCost = parsed.data.totalBatchCost
     ? new Prisma.Decimal(parsed.data.totalBatchCost)
     : null;
   const unitCost = totalBatchCost
-    ? totalBatchCost.div(quantityProduced).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP)
+    ? totalBatchCost.div(new Prisma.Decimal(quantityProduced)).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP)
     : undefined;
 
   await withTenantTransaction(context, async (tx) => {
-    const existing = await tx.inventoryMovement.findUnique({
-      where: {
-        businessId_idempotencyKey: {
-          businessId: context.businessId,
-          idempotencyKey: parsed.data.idempotencyKey,
-        },
-      },
-    });
-    if (existing) return;
-
     const branch = await tx.branch.findFirst({
       where: {
         id: parsed.data.branchId,
@@ -605,7 +609,7 @@ export async function recordProduction(formData: FormData) {
     });
     if (!variant) throw new Error("Active product variant was not found.");
 
-    const entryId = randomUUID();
+    const entryId = parsed.data.idempotencyKey;
     const movement = await applyInventoryMovement(tx, context, {
       branchId: branch.id,
       productId: parsed.data.productId,
@@ -619,6 +623,32 @@ export async function recordProduction(formData: FormData) {
       idempotencyKey: parsed.data.idempotencyKey,
       originalAt: productionDate,
     });
+    const existingEntry = await tx.productionEntry.findUnique({
+      where: {
+        businessId_movementId: {
+          businessId: context.businessId,
+          movementId: movement.id,
+        },
+      },
+    });
+    if (existingEntry) {
+      const sameBatchCost = existingEntry.totalBatchCost === null
+        ? totalBatchCost === null
+        : totalBatchCost !== null && existingEntry.totalBatchCost.equals(totalBatchCost);
+      const sameProduction =
+        existingEntry.id === entryId
+        && existingEntry.employeeId === context.userId
+        && existingEntry.branchId === branch.id
+        && existingEntry.productId === parsed.data.productId
+        && existingEntry.variantId === variant.id
+        && existingEntry.quantityProduced === quantityProduced
+        && existingEntry.productionDate.getTime() === productionDate.getTime()
+        && sameBatchCost
+        && existingEntry.costStatus === (totalBatchCost ? "RECORDED" : "UNRECORDED")
+        && existingEntry.remarks === (parsed.data.remarks ?? null);
+      if (!sameProduction) throw new InventoryIdempotencyConflictError();
+      return;
+    }
     const entry = await tx.productionEntry.create({
       data: {
         id: entryId,

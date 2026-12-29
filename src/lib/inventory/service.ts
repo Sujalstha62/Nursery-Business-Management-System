@@ -4,6 +4,7 @@ import { requireBranch, type AuthContext } from "@/lib/auth/context";
 import { writeAuditLog } from "@/lib/audit";
 import { prisma } from "@/lib/prisma";
 import { addInventoryCost, reduceCostedQuantity } from "@/lib/inventory/math";
+import { assertMatchingMovementReplay } from "@/lib/inventory/movement-idempotency";
 
 type Transaction = Prisma.TransactionClient;
 
@@ -12,7 +13,7 @@ export type MovementInput = {
   productId: string;
   variantId: string;
   type: InventoryMovementType;
-  quantityChange: Prisma.Decimal;
+  quantityChange: number;
   reason: string;
   sourceType: string;
   sourceId: string;
@@ -30,9 +31,36 @@ export async function applyInventoryMovement(
   if (!input.reason.trim() || !input.sourceType.trim() || !input.sourceId) {
     throw new Error("Every stock movement needs a reason and authorised source.");
   }
-  if (input.quantityChange.isZero()) throw new Error("Movement quantity must not be zero.");
-  if (input.quantityChange.isPositive() && !input.sourceId) {
-    throw new Error("Stock increases require an authorised source.");
+  if (
+    !Number.isInteger(input.quantityChange)
+    || Math.abs(input.quantityChange) > 2_147_483_647
+    || input.quantityChange === 0
+  ) {
+    throw new Error("Movement quantity must be a non-zero whole number within the inventory limit.");
+  }
+  if (!input.idempotencyKey.trim()) {
+    throw new Error("Every stock movement needs an idempotency key.");
+  }
+
+  await tx.$queryRaw<Array<{ locked: number }>>`
+    WITH lock_key AS MATERIALIZED (
+      SELECT pg_advisory_xact_lock(
+        hashtextextended(${`${context.businessId}:${input.idempotencyKey}`}, 0)
+      )
+    )
+    SELECT 1 AS locked FROM lock_key
+  `;
+  const existing = await tx.inventoryMovement.findUnique({
+    where: {
+      businessId_idempotencyKey: {
+        businessId: context.businessId,
+        idempotencyKey: input.idempotencyKey,
+      },
+    },
+  });
+  if (existing) {
+    assertMatchingMovementReplay(existing, { ...input, actorId: context.userId });
+    return existing;
   }
 
   const variant = await tx.productVariant.findFirst({
@@ -66,26 +94,19 @@ export async function applyInventoryMovement(
     FOR UPDATE
   `;
 
-  const existing = await tx.inventoryMovement.findUnique({
-    where: {
-      businessId_idempotencyKey: {
-        businessId: context.businessId,
-        idempotencyKey: input.idempotencyKey,
-      },
-    },
-  });
-  if (existing) return existing;
-
   const balance = await tx.inventoryBalance.findUniqueOrThrow({
     where: { businessId_branchId_variantId: key },
   });
   const previousQuantity = balance.quantity;
-  const newQuantity = previousQuantity.plus(input.quantityChange);
-  if (newQuantity.isNegative()) throw new Error("Stock cannot be reduced below zero.");
+  const newQuantity = previousQuantity + input.quantityChange;
+  if (!Number.isSafeInteger(newQuantity) || newQuantity > 2_147_483_647) {
+    throw new Error("The resulting stock quantity exceeds the inventory limit.");
+  }
+  if (newQuantity < 0) throw new Error("Stock cannot be reduced below zero.");
 
   let costedQuantity = balance.costedQuantity;
   let averageCost = balance.averageCost;
-  if (input.quantityChange.isPositive()) {
+  if (input.quantityChange > 0) {
     const cost = addInventoryCost(
       costedQuantity,
       averageCost,
@@ -94,13 +115,13 @@ export async function applyInventoryMovement(
     );
     costedQuantity = cost.costedQuantity;
     averageCost = cost.averageCost;
-  } else if (input.quantityChange.isNegative()) {
+  } else {
     costedQuantity = reduceCostedQuantity(
       previousQuantity,
       costedQuantity,
-      input.quantityChange.abs(),
+      Math.abs(input.quantityChange),
     );
-    if (newQuantity.isZero()) averageCost = null;
+    if (newQuantity === 0) averageCost = null;
   }
 
   const movementId = randomUUID();

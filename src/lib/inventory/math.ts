@@ -1,20 +1,20 @@
 import { Prisma } from "@prisma/client";
 
 export function weightedAverageCost(
-  oldCostedQuantity: Prisma.Decimal,
+  oldCostedQuantity: number,
   oldAverageCost: Prisma.Decimal | null,
-  receivedQuantity: Prisma.Decimal,
+  receivedQuantity: number,
   receivedUnitCost: Prisma.Decimal,
 ) {
   const previousCost = oldAverageCost ?? new Prisma.Decimal(0);
-  const totalCostedQuantity = oldCostedQuantity.plus(receivedQuantity);
-  if (totalCostedQuantity.isZero()) {
+  const totalCostedQuantity = oldCostedQuantity + receivedQuantity;
+  if (totalCostedQuantity === 0) {
     return { costedQuantity: totalCostedQuantity, averageCost: null };
   }
 
-  const averageCost = oldCostedQuantity
+  const averageCost = new Prisma.Decimal(oldCostedQuantity)
     .mul(previousCost)
-    .plus(receivedQuantity.mul(receivedUnitCost))
+    .plus(new Prisma.Decimal(receivedQuantity).mul(receivedUnitCost))
     .div(totalCostedQuantity)
     .toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP);
 
@@ -22,9 +22,9 @@ export function weightedAverageCost(
 }
 
 export function addInventoryCost(
-  oldCostedQuantity: Prisma.Decimal,
+  oldCostedQuantity: number,
   oldAverageCost: Prisma.Decimal | null,
-  receivedQuantity: Prisma.Decimal,
+  receivedQuantity: number,
   receivedUnitCost?: Prisma.Decimal,
 ) {
   if (receivedUnitCost === undefined) {
@@ -39,13 +39,12 @@ export function addInventoryCost(
 }
 
 export function reduceCostedQuantity(
-  quantity: Prisma.Decimal,
-  costedQuantity: Prisma.Decimal,
-  reduction: Prisma.Decimal,
+  quantity: number,
+  costedQuantity: number,
+  reduction: number,
 ) {
-  if (quantity.isZero() || reduction.gte(quantity)) return new Prisma.Decimal(0);
-  return costedQuantity
-    .mul(quantity.minus(reduction))
-    .div(quantity)
-    .toDecimalPlaces(3, Prisma.Decimal.ROUND_HALF_UP);
+  if (quantity === 0 || reduction >= quantity) return 0;
+  const uncostedQuantity = quantity - costedQuantity;
+  const reductionFromCostedStock = Math.max(0, reduction - uncostedQuantity);
+  return Math.max(0, costedQuantity - reductionFromCostedStock);
 }

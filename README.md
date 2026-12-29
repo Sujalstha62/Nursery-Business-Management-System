@@ -20,13 +20,21 @@ This is a foundation, not a claim of production readiness. No live PostgreSQL/Su
 ## Phase 2: Product Catalogue and Inventory
 
 - Universal, business-configurable product categories and parent products with stockable variants
+- Category-scoped, persisted product/variant attributes with text, number, yes/no, and configured-option values
 - Stable generated SKUs with business-scoped, case-insensitive database uniqueness
-- Branch-specific inventory balances, low-stock thresholds, decimal weighted-average costing, and immutable movement/cost ledgers
+- Whole-unit inventory quantities, branch-specific low-stock thresholds, decimal weighted-average costing, and immutable movement/cost ledgers
+- Append-only selling-price history with actor, effective time, previous/new prices, and an optional reason; this remains separate from purchase-cost history
 - Approval-based stock adjustments, stale-aware stocktakes, and growing-branch production entries
 - Tenant- and branch-scoped warehouse, movement, low-stock, catalogue, and workflow screens
 - Product image uploads to the tenant-folder-scoped public `product-images` Supabase Storage bucket (JPEG/PNG/WebP, maximum 5 MB)
 
-The Phase 2 migration seeds the initial categories and permission keys for existing businesses, and provisions those defaults for subsequently created businesses. The existing owner role receives the new permissions; other roles can be configured through the existing permission system. New inventory tables are not granted direct browser-table access: mutations and reads go through authenticated server actions/queries, with tenant filters, permission checks, branch checks, and transaction-aware audits.
+The Phase 2 migrations seed the initial categories and permission keys for existing businesses, and provision those defaults for subsequently created businesses. Whole-unit quantities are enforced in PostgreSQL integer columns and server-side validation; fractional stock counts are not supported. The migration stops with an explicit error if existing quantity data contains fractions or exceeds the integer range, so reconcile those values before retrying rather than allowing implicit rounding.
+
+The existing owner role receives the new permissions; other roles remain configurable through the existing permission system. Financial editing uses `products.price.change` and `products.cost.change`, separate from `products.edit`; viewing prices and costs remains separately permission-gated. Selling-price history is append-only and transactionally written with each price update and audit event. Future sale records should snapshot the exact applied price rather than rely on the then-current catalogue price.
+
+Uncosted production is not assigned a zero value. To keep the costed stock quantity integral when known-cost and uncosted stock are mixed, outgoing quantities draw down uncosted units first; recorded-cost units remain valued at their weighted-average cost until those uncosted units are depleted.
+
+New inventory tables are not granted direct browser-table access: mutations and reads go through authenticated server actions/queries, with tenant filters, permission checks, branch checks, and transaction-aware audits.
 
 Stock adjustment evidence currently accepts a URL; evidence file uploads are not included. Internal production is posted by a user with `inventory.production.create`; there is no separate production approval permission in this phase. Purchases, sales, returns, transfers, FIFO, external notifications, and offline synchronization remain future work.
 
@@ -71,6 +79,7 @@ Migrations are append-only:
 - `prisma/migrations/20261229000000_security_remediation`
 - `prisma/migrations/20261229000001_final_hardening`
 - `prisma/migrations/20261229000002_catalogue_inventory`
+- `prisma/migrations/20261229000003_phase2_remediation`
 
 The final migration checks for existing orphan profiles or multiple owners before adding integrity constraints; it raises an error without deleting records if reconciliation is required. Do not edit migrations already applied to an environment. Back up the database before upgrades and resolve any migration precondition errors explicitly.
 

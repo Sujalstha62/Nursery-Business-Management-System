@@ -1,12 +1,18 @@
 "use server";
 
 import { randomUUID } from "node:crypto";
-import { Prisma } from "@prisma/client";
+import { Prisma, type ProductAttributeDefinition } from "@prisma/client";
 import { revalidatePath } from "next/cache";
 import { redirect } from "next/navigation";
 import { z } from "zod";
 import { requireAuthContext, requirePermission } from "@/lib/auth/context";
 import { writeAuditLog } from "@/lib/audit";
+import {
+  AttributeValidationError,
+  collectAttributeValues,
+  validateAttributeValue,
+} from "@/lib/catalogue/attributes";
+import { recordVariantPriceChange } from "@/lib/catalogue/price-history";
 import { withTenantTransaction } from "@/lib/tenant-db";
 
 const httpUrl = z.string().url().refine((value) => {
@@ -29,7 +35,8 @@ const productSchema = z.object({
   description: z.string().trim().max(1000).optional(),
   imageUrl: httpUrl.max(2048).optional().or(z.literal("")),
   purchaseCost: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional().or(z.literal("")),
-  sellingPrice: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/),
+  sellingPrice: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional().or(z.literal("")),
+  priceChangeReason: z.string().trim().max(500).optional(),
   unit: z.string().trim().min(1).max(30),
 });
 const variantSchema = z.object({
@@ -39,8 +46,20 @@ const variantSchema = z.object({
   description: z.string().trim().max(1000).optional(),
   imageUrl: httpUrl.max(2048).optional().or(z.literal("")),
   purchaseCost: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional().or(z.literal("")),
-  sellingPrice: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/),
+  sellingPrice: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional().or(z.literal("")),
+  priceChangeReason: z.string().trim().max(500).optional(),
   unit: z.string().trim().min(1).max(30),
+});
+const attributeDefinitionSchema = z.object({
+  id: z.string().uuid().optional(),
+  categoryId: z.string().uuid(),
+  key: z.string().trim().regex(/^[a-z][a-z0-9_]{0,79}$/),
+  label: z.string().trim().min(1).max(100),
+  valueType: z.enum(["TEXT", "NUMBER", "BOOLEAN", "OPTION"]),
+  scope: z.enum(["PRODUCT", "VARIANT", "BOTH"]),
+  options: z.string().max(1000).optional(),
+  isRequired: z.boolean(),
+  isActive: z.boolean(),
 });
 const uuidSchema = z.string().uuid();
 
@@ -53,8 +72,88 @@ function optionalValue(formData: FormData, key: string) {
   return formValue(formData, key) || undefined;
 }
 
+function presentValue(formData: FormData, key: string) {
+  const value = formData.get(key);
+  return typeof value === "string" ? value.trim() : undefined;
+}
+
 function decimalOrNull(value: string | undefined) {
   return value ? new Prisma.Decimal(value) : null;
+}
+
+function definitionsForScope(
+  definitions: ProductAttributeDefinition[],
+  scope: "PRODUCT" | "VARIANT",
+) {
+  return definitions.filter((definition) =>
+    definition.isActive && (definition.scope === scope || definition.scope === "BOTH"),
+  );
+}
+
+async function saveAttributeValues(
+  tx: Prisma.TransactionClient,
+  businessId: string,
+  categoryId: string,
+  productId: string,
+  definitions: ProductAttributeDefinition[],
+  values: Array<{ definitionId: string; value: string }>,
+  replaceAll = false,
+) {
+  const activeIds = definitionsForScope(definitions, "PRODUCT").map(({ id }) => id);
+  if (replaceAll || activeIds.length) {
+    await tx.productAttributeValue.deleteMany({
+      where: {
+        businessId,
+        productId,
+        ...(replaceAll ? {} : { definitionId: { in: activeIds } }),
+      },
+    });
+  }
+  if (values.length) {
+    await tx.productAttributeValue.createMany({
+      data: values.map(({ definitionId, value }) => ({
+        businessId,
+        categoryId,
+        productId,
+        definitionId,
+        value,
+      })),
+    });
+  }
+}
+
+async function saveVariantAttributeValues(
+  tx: Prisma.TransactionClient,
+  businessId: string,
+  categoryId: string,
+  productId: string,
+  variantId: string,
+  definitions: ProductAttributeDefinition[],
+  values: Array<{ definitionId: string; value: string }>,
+  replaceAll = false,
+) {
+  const activeIds = definitionsForScope(definitions, "VARIANT").map(({ id }) => id);
+  if (replaceAll || activeIds.length) {
+    await tx.variantAttributeValue.deleteMany({
+      where: {
+        businessId,
+        variantId,
+        ...(replaceAll ? {} : { definitionId: { in: activeIds } }),
+      },
+    });
+  }
+  if (values.length) {
+    await tx.variantAttributeValue.createMany({
+      data: values.map(({ definitionId, value }) => ({
+        businessId,
+        categoryId,
+        productId,
+        variantId,
+        definitionId,
+        value,
+      })),
+    });
+  }
 }
 
 function generatedSku() {
@@ -67,6 +166,17 @@ async function handleUniqueConstraint(operation: () => Promise<void>) {
   } catch (error) {
     if (error instanceof Prisma.PrismaClientKnownRequestError && error.code === "P2002") {
       redirect("/inventory/products?error=duplicate");
+    }
+    throw error;
+  }
+}
+
+async function handleAttributeValidation<T>(operation: () => Promise<T>) {
+  try {
+    return await operation();
+  } catch (error) {
+    if (error instanceof AttributeValidationError) {
+      redirect("/inventory/products?error=attribute");
     }
     throw error;
   }
@@ -125,6 +235,109 @@ export async function saveCategory(formData: FormData) {
   refreshCatalogue();
 }
 
+export async function saveAttributeDefinition(formData: FormData) {
+  const context = await requireAuthContext();
+  requirePermission(context, "products.manage_categories");
+  const parsed = attributeDefinitionSchema.safeParse({
+    id: optionalValue(formData, "id"),
+    categoryId: formValue(formData, "categoryId"),
+    key: formValue(formData, "key"),
+    label: formValue(formData, "label"),
+    valueType: formValue(formData, "valueType"),
+    scope: formValue(formData, "scope"),
+    options: formValue(formData, "options"),
+    isRequired: formData.get("isRequired") === "on",
+    isActive: formData.get("isActive") === "on",
+  });
+  if (!parsed.success) redirect("/inventory/products?error=attribute-definition");
+
+  const options = parsed.data.valueType === "OPTION"
+    ? [...new Set((parsed.data.options ?? "").split(/\r?\n/).map((item) => item.trim()).filter(Boolean))]
+    : [];
+  if (parsed.data.valueType === "OPTION" && options.length === 0) {
+    redirect("/inventory/products?error=attribute-definition");
+  }
+
+  await handleUniqueConstraint(() => withTenantTransaction(context, async (tx) => {
+    const category = await tx.productCategory.findFirst({
+      where: { id: parsed.data.categoryId, businessId: context.businessId },
+      select: { id: true },
+    });
+    if (!category) throw new Error("Category not found in the authenticated business.");
+
+    const before = parsed.data.id
+      ? await tx.productAttributeDefinition.findFirst({
+        where: {
+          id: parsed.data.id,
+          businessId: context.businessId,
+          categoryId: category.id,
+        },
+      })
+      : null;
+    if (parsed.data.id && !before) {
+      throw new Error("Attribute definition not found in the authenticated category.");
+    }
+
+    const definition = {
+      key: parsed.data.key,
+      label: parsed.data.label,
+      valueType: parsed.data.valueType,
+      scope: parsed.data.scope,
+      options,
+      isRequired: parsed.data.isRequired,
+      isActive: parsed.data.isActive,
+    };
+    if (before) {
+      const [productValues, variantValues] = await Promise.all([
+        tx.productAttributeValue.findMany({
+          where: { businessId: context.businessId, definitionId: before.id },
+          select: { value: true },
+        }),
+        tx.variantAttributeValue.findMany({
+          where: { businessId: context.businessId, definitionId: before.id },
+          select: { value: true },
+        }),
+      ]);
+      if (
+        (definition.scope === "VARIANT" && productValues.length > 0)
+        || (definition.scope === "PRODUCT" && variantValues.length > 0)
+        || productValues.some(({ value }) => validateAttributeValue(definition, value).error)
+        || variantValues.some(({ value }) => validateAttributeValue(definition, value).error)
+      ) {
+        throw new Error("Update or remove saved attribute values before changing this definition.");
+      }
+      await tx.productAttributeDefinition.update({
+        where: { id: before.id },
+        data: definition,
+      });
+      await writeAuditLog(context, {
+        action: "products.attribute.update",
+        entityType: "product_attribute_definition",
+        entityId: before.id,
+        metadata: {
+          before: { key: before.key, label: before.label, valueType: before.valueType, scope: before.scope },
+          after: definition,
+        },
+      }, tx);
+    } else {
+      const created = await tx.productAttributeDefinition.create({
+        data: {
+          businessId: context.businessId,
+          categoryId: category.id,
+          ...definition,
+        },
+      });
+      await writeAuditLog(context, {
+        action: "products.attribute.create",
+        entityType: "product_attribute_definition",
+        entityId: created.id,
+        metadata: { key: created.key, label: created.label, categoryId: category.id },
+      }, tx);
+    }
+  }));
+  refreshCatalogue();
+}
+
 export async function createProduct(formData: FormData) {
   const context = await requireAuthContext();
   requirePermission(context, "products.create");
@@ -133,28 +346,40 @@ export async function createProduct(formData: FormData) {
     categoryId: formValue(formData, "categoryId"),
     description: optionalValue(formData, "description"),
     imageUrl: optionalValue(formData, "imageUrl") ?? "",
-    purchaseCost: optionalValue(formData, "purchaseCost") ?? "",
-    sellingPrice: formValue(formData, "sellingPrice"),
+    purchaseCost: presentValue(formData, "purchaseCost"),
+    sellingPrice: presentValue(formData, "sellingPrice"),
+    priceChangeReason: presentValue(formData, "priceChangeReason"),
     unit: formValue(formData, "unit") || "each",
   });
   if (!parsed.success) redirect("/inventory/products?error=product");
-  if (parsed.data.purchaseCost && !context.permissions.has("products.edit")) {
-    throw new Error("Product edit permission is required to set purchase cost.");
+  const initialPrice = new Prisma.Decimal(parsed.data.sellingPrice || "0");
+  const initialCost = decimalOrNull(parsed.data.purchaseCost);
+  if (initialCost && !context.permissions.has("products.cost.change")) {
+    throw new Error("products.cost.change permission is required to set purchase cost.");
   }
-  if (!context.permissions.has("products.edit") && new Prisma.Decimal(parsed.data.sellingPrice).gt(0)) {
-    throw new Error("Product edit permission is required to set a selling price.");
+  if (!initialPrice.isZero() && !context.permissions.has("products.price.change")) {
+    throw new Error("products.price.change permission is required to set a selling price.");
   }
 
-  await handleUniqueConstraint(() => withTenantTransaction(context, async (tx) => {
+  await handleUniqueConstraint(() => handleAttributeValidation(() => withTenantTransaction(context, async (tx) => {
     const category = await tx.productCategory.findFirst({
       where: { id: parsed.data.categoryId, businessId: context.businessId, isActive: true },
-      select: { id: true },
+      include: { attributeDefinitions: true },
     });
     if (!category) throw new Error("Choose an active category in this business.");
+    const productAttributeValues = collectAttributeValues(
+      formData,
+      category.attributeDefinitions,
+      "PRODUCT",
+    );
+    const variantAttributeValues = collectAttributeValues(
+      formData,
+      category.attributeDefinitions,
+      "VARIANT",
+    );
 
     const productId = randomUUID();
     const variantId = randomUUID();
-    const initialCost = decimalOrNull(parsed.data.purchaseCost);
     const product = await tx.product.create({
       data: {
         id: productId,
@@ -174,10 +399,27 @@ export async function createProduct(formData: FormData) {
         name: "Standard",
         unit: parsed.data.unit,
         purchaseCost: initialCost,
-        sellingPrice: new Prisma.Decimal(parsed.data.sellingPrice),
+        sellingPrice: initialPrice,
         isDefault: true,
       },
     });
+    await saveAttributeValues(
+      tx,
+      context.businessId,
+      category.id,
+      product.id,
+      category.attributeDefinitions,
+      productAttributeValues,
+    );
+    await saveVariantAttributeValues(
+      tx,
+      context.businessId,
+      category.id,
+      product.id,
+      variant.id,
+      category.attributeDefinitions,
+      variantAttributeValues,
+    );
     const branches = await tx.branch.findMany({
       where: { businessId: context.businessId, isActive: true },
       select: { id: true },
@@ -221,7 +463,14 @@ export async function createProduct(formData: FormData) {
         metadata: { purchaseCost: initialCost.toString() },
       }, tx);
     }
-  }));
+    await recordVariantPriceChange(tx, context, {
+      productId: product.id,
+      variantId: variant.id,
+      previousPrice: new Prisma.Decimal(0),
+      newPrice: initialPrice,
+      reason: parsed.data.priceChangeReason,
+    });
+  })));
   refreshCatalogue();
 }
 
@@ -234,27 +483,34 @@ export async function createVariant(formData: FormData) {
     sku: optionalValue(formData, "sku") ?? "",
     description: optionalValue(formData, "description"),
     imageUrl: optionalValue(formData, "imageUrl") ?? "",
-    purchaseCost: optionalValue(formData, "purchaseCost") ?? "",
-    sellingPrice: formValue(formData, "sellingPrice"),
+    purchaseCost: presentValue(formData, "purchaseCost"),
+    sellingPrice: presentValue(formData, "sellingPrice"),
+    priceChangeReason: presentValue(formData, "priceChangeReason"),
     unit: formValue(formData, "unit") || "each",
   });
   if (!parsed.success) redirect("/inventory/products?error=variant");
-  if (parsed.data.purchaseCost && !context.permissions.has("products.edit")) {
-    throw new Error("Product edit permission is required to set purchase cost.");
+  const initialPrice = new Prisma.Decimal(parsed.data.sellingPrice || "0");
+  const initialCost = decimalOrNull(parsed.data.purchaseCost);
+  if (initialCost && !context.permissions.has("products.cost.change")) {
+    throw new Error("products.cost.change permission is required to set purchase cost.");
   }
-  if (!context.permissions.has("products.edit") && new Prisma.Decimal(parsed.data.sellingPrice).gt(0)) {
-    throw new Error("Product edit permission is required to set a selling price.");
+  if (!initialPrice.isZero() && !context.permissions.has("products.price.change")) {
+    throw new Error("products.price.change permission is required to set a selling price.");
   }
 
-  await handleUniqueConstraint(() => withTenantTransaction(context, async (tx) => {
+  await handleUniqueConstraint(() => handleAttributeValidation(() => withTenantTransaction(context, async (tx) => {
     const product = await tx.product.findFirst({
       where: { id: parsed.data.productId, businessId: context.businessId, isActive: true },
-      select: { id: true },
+      include: { category: { include: { attributeDefinitions: true } } },
     });
     if (!product) throw new Error("Active product was not found.");
+    const variantAttributeValues = collectAttributeValues(
+      formData,
+      product.category.attributeDefinitions,
+      "VARIANT",
+    );
 
     const variantId = randomUUID();
-    const initialCost = decimalOrNull(parsed.data.purchaseCost);
     const variant = await tx.productVariant.create({
       data: {
         id: variantId,
@@ -266,9 +522,18 @@ export async function createVariant(formData: FormData) {
         imageUrl: parsed.data.imageUrl || null,
         unit: parsed.data.unit,
         purchaseCost: initialCost,
-        sellingPrice: new Prisma.Decimal(parsed.data.sellingPrice),
+        sellingPrice: initialPrice,
       },
     });
+    await saveVariantAttributeValues(
+      tx,
+      context.businessId,
+      product.categoryId,
+      product.id,
+      variant.id,
+      product.category.attributeDefinitions,
+      variantAttributeValues,
+    );
     const branches = await tx.branch.findMany({
       where: { businessId: context.businessId, isActive: true },
       select: { id: true },
@@ -306,7 +571,14 @@ export async function createVariant(formData: FormData) {
         metadata: { purchaseCost: initialCost.toString() },
       }, tx);
     }
-  }));
+    await recordVariantPriceChange(tx, context, {
+      productId: product.id,
+      variantId: variant.id,
+      previousPrice: new Prisma.Decimal(0),
+      newPrice: initialPrice,
+      reason: parsed.data.priceChangeReason,
+    });
+  })));
   refreshCatalogue();
 }
 
@@ -327,16 +599,48 @@ export async function updateProduct(formData: FormData) {
   });
   if (!id.success || !parsed.success) redirect("/inventory/products?error=product");
 
-  await withTenantTransaction(context, async (tx) => {
+  await handleAttributeValidation(() => withTenantTransaction(context, async (tx) => {
     const category = await tx.productCategory.findFirst({
       where: { id: parsed.data.categoryId, businessId: context.businessId, isActive: true },
-      select: { id: true },
+      include: { attributeDefinitions: true },
     });
     if (!category) throw new Error("Choose an active category in this business.");
     const before = await tx.product.findFirst({
       where: { id: id.data, businessId: context.businessId },
     });
     if (!before) throw new Error("Product not found in the authenticated business.");
+    const categoryChanged = before.categoryId !== category.id;
+    const productAttributeValues = collectAttributeValues(
+      formData,
+      category.attributeDefinitions,
+      "PRODUCT",
+    );
+    if (categoryChanged) {
+      const [productValueCount, variantValueCount] = await Promise.all([
+        tx.productAttributeValue.count({
+          where: { businessId: context.businessId, productId: before.id },
+        }),
+        tx.variantAttributeValue.count({
+          where: { businessId: context.businessId, productId: before.id },
+        }),
+      ]);
+      if (
+        productValueCount > 0
+        || variantValueCount > 0
+        || category.attributeDefinitions.some((definition) =>
+          definition.isActive
+          && definition.isRequired
+          && (definition.scope === "VARIANT" || definition.scope === "BOTH"),
+        )
+      ) {
+        throw new Error("Reassign or clear category attributes before changing this product's category.");
+      }
+    }
+    if (categoryChanged) {
+      await tx.variantAttributeValue.deleteMany({
+        where: { businessId: context.businessId, productId: before.id },
+      });
+    }
     const product = await tx.product.update({
       where: { id: before.id },
       data: {
@@ -345,62 +649,122 @@ export async function updateProduct(formData: FormData) {
         description: parsed.data.description ?? null,
       },
     });
+    await saveAttributeValues(
+      tx,
+      context.businessId,
+      category.id,
+      product.id,
+      category.attributeDefinitions,
+      productAttributeValues,
+      categoryChanged,
+    );
     await writeAuditLog(context, {
       action: "products.update",
       entityType: "product",
       entityId: product.id,
-      metadata: { before: { name: before.name, categoryId: before.categoryId }, after: parsed.data },
+      metadata: {
+        before: { name: before.name, categoryId: before.categoryId },
+        after: parsed.data,
+        attributeValues: productAttributeValues,
+      },
     }, tx);
-  });
+  }));
   refreshCatalogue();
 }
 
 export async function updateVariant(formData: FormData) {
   const context = await requireAuthContext();
-  requirePermission(context, "products.edit");
+  const canEditDetails = context.permissions.has("products.edit");
+  const canChangePrice = context.permissions.has("products.price.change");
+  const canChangeCost = context.permissions.has("products.cost.change");
+  if (!canEditDetails && !canChangePrice && !canChangeCost) {
+    throw new Error("A product or financial-edit permission is required.");
+  }
   const id = uuidSchema.safeParse(formValue(formData, "id"));
-  const parsed = variantSchema.omit({ productId: true, sellingPrice: true }).extend({
-    sellingPrice: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional(),
+  const parsed = z.object({
+    name: z.string().trim().min(1).max(160).optional(),
+    sku: z.string().trim().max(100).optional(),
+    description: z.string().trim().max(1000).optional(),
+    imageUrl: httpUrl.max(2048).optional().or(z.literal("")),
+    purchaseCost: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional().or(z.literal("")),
+    sellingPrice: z.string().regex(/^\d{1,10}(?:\.\d{1,4})?$/).optional().or(z.literal("")),
+    priceChangeReason: z.string().trim().max(500).optional(),
+    unit: z.string().trim().min(1).max(30).optional(),
   }).safeParse({
-    name: formValue(formData, "name"),
-    sku: formValue(formData, "sku"),
-    description: optionalValue(formData, "description"),
-    imageUrl: optionalValue(formData, "imageUrl") ?? "",
-    purchaseCost: optionalValue(formData, "purchaseCost"),
-    sellingPrice: optionalValue(formData, "sellingPrice"),
-    unit: formValue(formData, "unit"),
+    name: presentValue(formData, "name"),
+    sku: presentValue(formData, "sku"),
+    description: presentValue(formData, "description"),
+    imageUrl: presentValue(formData, "imageUrl"),
+    purchaseCost: presentValue(formData, "purchaseCost"),
+    sellingPrice: presentValue(formData, "sellingPrice"),
+    priceChangeReason: presentValue(formData, "priceChangeReason"),
+    unit: presentValue(formData, "unit"),
   });
   if (!id.success || !parsed.success) redirect("/inventory/products?error=variant");
 
-  await handleUniqueConstraint(() => withTenantTransaction(context, async (tx) => {
+  const coreFields = ["name", "sku", "description", "imageUrl", "unit"] as const;
+  const coreSubmitted = coreFields.some((field) => parsed.data[field] !== undefined);
+  if (coreSubmitted && !canEditDetails) {
+    throw new Error("products.edit permission is required to edit variant details.");
+  }
+
+  await handleUniqueConstraint(() => handleAttributeValidation(() => withTenantTransaction(context, async (tx) => {
     const before = await tx.productVariant.findFirst({
       where: { id: id.data, businessId: context.businessId },
+      include: { product: { include: { category: { include: { attributeDefinitions: true } } } } },
     });
     if (!before) throw new Error("Variant not found in the authenticated business.");
-    const purchaseCost = parsed.data.purchaseCost === undefined
+    const purchaseCost = !parsed.data.purchaseCost
       ? before.purchaseCost
-      : decimalOrNull(parsed.data.purchaseCost);
-    const sellingPrice = parsed.data.sellingPrice === undefined
+      : new Prisma.Decimal(parsed.data.purchaseCost);
+    const sellingPrice = !parsed.data.sellingPrice
       ? before.sellingPrice
       : new Prisma.Decimal(parsed.data.sellingPrice);
+    const costChanged = before.purchaseCost?.toString() !== purchaseCost?.toString();
+    if (costChanged && !canChangeCost) {
+      throw new Error("products.cost.change permission is required to change purchase cost.");
+    }
+    const priceChanged = !before.sellingPrice.equals(sellingPrice);
+    if (priceChanged && !canChangePrice) {
+      throw new Error("products.price.change permission is required to change selling price.");
+    }
+    const coreData = {
+      ...(parsed.data.name === undefined ? {} : { name: parsed.data.name }),
+      ...(parsed.data.sku === undefined ? {} : { sku: parsed.data.sku.toUpperCase() || generatedSku() }),
+      ...(parsed.data.description === undefined ? {} : { description: parsed.data.description || null }),
+      ...(parsed.data.imageUrl === undefined ? {} : { imageUrl: parsed.data.imageUrl || null }),
+      ...(parsed.data.unit === undefined ? {} : { unit: parsed.data.unit }),
+    };
+    const attributeValues = canEditDetails
+      ? collectAttributeValues(formData, before.product.category.attributeDefinitions, "VARIANT")
+      : [];
     const variant = await tx.productVariant.update({
       where: { id: before.id },
       data: {
-        name: parsed.data.name,
-        sku: parsed.data.sku?.toUpperCase() || generatedSku(),
-        description: parsed.data.description ?? null,
-        imageUrl: parsed.data.imageUrl || null,
-        unit: parsed.data.unit,
+        ...coreData,
         purchaseCost,
         sellingPrice,
       },
     });
-    await writeAuditLog(context, {
-      action: "products.variant.update",
-      entityType: "product_variant",
-      entityId: variant.id,
-      metadata: { name: { before: before.name, after: variant.name } },
-    }, tx);
+    if (canEditDetails) {
+      await saveVariantAttributeValues(
+        tx,
+        context.businessId,
+        before.product.categoryId,
+        before.product.id,
+        variant.id,
+        before.product.category.attributeDefinitions,
+        attributeValues,
+      );
+    }
+    if (Object.keys(coreData).length) {
+      await writeAuditLog(context, {
+        action: "products.variant.update",
+        entityType: "product_variant",
+        entityId: variant.id,
+        metadata: { name: { before: before.name, after: variant.name } },
+      }, tx);
+    }
     if (before.sku !== variant.sku) {
       await writeAuditLog(context, {
         action: "products.sku.change",
@@ -409,32 +773,33 @@ export async function updateVariant(formData: FormData) {
         metadata: { before: before.sku, after: variant.sku },
       }, tx);
     }
-    if (
-      before.purchaseCost?.toString() !== purchaseCost?.toString() ||
-      before.sellingPrice.toString() !== sellingPrice.toString()
-    ) {
-      if (before.purchaseCost?.toString() !== purchaseCost?.toString() && purchaseCost) {
-        await tx.variantCostHistory.create({
-          data: {
-            businessId: context.businessId,
-            variantId: variant.id,
-            sourceType: "CATALOGUE_EDIT",
-            sourceId: variant.id,
-            unitCost: purchaseCost,
-          },
-        });
-      }
+    if (costChanged) {
+      await tx.variantCostHistory.create({
+        data: {
+          businessId: context.businessId,
+          variantId: variant.id,
+          sourceType: "CATALOGUE_EDIT",
+          sourceId: variant.id,
+          unitCost: purchaseCost,
+        },
+      });
       await writeAuditLog(context, {
-        action: "products.price_cost.change",
+        action: "products.cost.change",
         entityType: "product_variant",
         entityId: variant.id,
-        metadata: {
-          purchaseCost: { before: before.purchaseCost?.toString() ?? null, after: purchaseCost?.toString() ?? null },
-          sellingPrice: { before: before.sellingPrice.toString(), after: sellingPrice.toString() },
-        },
+        metadata: { before: before.purchaseCost?.toString() ?? null, after: purchaseCost?.toString() ?? null },
       }, tx);
     }
-  }));
+    if (priceChanged) {
+      await recordVariantPriceChange(tx, context, {
+        productId: variant.productId,
+        variantId: variant.id,
+        previousPrice: before.sellingPrice,
+        newPrice: sellingPrice,
+        reason: parsed.data.priceChangeReason,
+      });
+    }
+  })));
   refreshCatalogue();
 }
 

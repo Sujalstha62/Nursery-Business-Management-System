@@ -50,7 +50,7 @@ export function StocktakeCountForm({
                       name={`counted:${line.id}`}
                       type="number"
                       min="0"
-                      step="0.001"
+                      step="1"
                       required
                       value={count ?? ""}
                       onChange={(event) => setCounts((previous) => ({ ...previous, [line.id]: event.target.value }))}
@@ -59,7 +59,7 @@ export function StocktakeCountForm({
                   </td>
                   <td className="px-3 py-3">
                     <output aria-live="polite">
-                      {difference === null ? "—" : `${difference > 0 ? "+" : ""}${difference.toFixed(3)} ${line.unit}`}
+                      {difference === null ? "—" : `${difference > 0 ? "+" : ""}${difference} ${line.unit}`}
                     </output>
                   </td>
                   <td className="px-3 py-3">
