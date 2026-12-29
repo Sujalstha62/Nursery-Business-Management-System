@@ -20,3 +20,14 @@ export function formatDate(date: Date, locale = DEFAULT_REGIONAL_SETTINGS.locale
     day: "numeric",
   }).format(date);
 }
+
+export function formatDateTime(date: Date, locale = DEFAULT_REGIONAL_SETTINGS.locale) {
+  return new Intl.DateTimeFormat(locale, {
+    timeZone: DEFAULT_REGIONAL_SETTINGS.timezone,
+    year: "numeric",
+    month: "short",
+    day: "numeric",
+    hour: "numeric",
+    minute: "2-digit",
+  }).format(date);
+}

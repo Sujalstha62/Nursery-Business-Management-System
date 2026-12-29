@@ -22,7 +22,7 @@ export default async function DashboardPage() {
   const assignedBranches = await findAccessibleBranches(context);
 
   return (
-    <AppShell email={context.email}>
+    <AppShell email={context.email} permissions={[...context.permissions]}>
       <div className="mx-auto max-w-5xl">
         <p className="text-sm font-medium text-emerald-700">{context.businessName}</p>
         <h1 className="mt-1 text-2xl font-semibold text-stone-950">Dashboard</h1>
@@ -39,7 +39,7 @@ export default async function DashboardPage() {
         <section className="mt-4 rounded-xl border border-dashed border-stone-300 bg-white p-6">
           <h2 className="font-semibold text-stone-900">Foundation ready</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-stone-600">
-            Authentication, tenant isolation, branch assignments, configurable permissions, audit logging, and the application shell are configured. Operational modules are intentionally not included in this phase.
+            Your catalogue and branch inventory are ready to manage. Use the navigation to review products, stock movements, adjustments, stocktaking, production entries, and low-stock items.
           </p>
         </section>
       </div>

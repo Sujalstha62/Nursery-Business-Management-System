@@ -1,7 +1,8 @@
 import { randomUUID } from "node:crypto";
-import { PrismaClient } from "@prisma/client";
+import { Prisma, PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { writeAuditLog } from "@/lib/audit";
+import { applyInventoryMovement } from "@/lib/inventory/service";
 import type { AuthContext } from "@/lib/auth/context";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
@@ -58,6 +59,10 @@ async function addAuthProfile(businessId: string) {
 afterEach(async () => {
   if (!db) return;
   for (const fixture of fixtures.splice(0)) {
+    await db.inventoryBalance.deleteMany({ where: { businessId: fixture.businessId } });
+    await db.productVariant.deleteMany({ where: { businessId: fixture.businessId } });
+    await db.product.deleteMany({ where: { businessId: fixture.businessId } });
+    await db.productCategory.deleteMany({ where: { businessId: fixture.businessId } });
     await db.businessOwnerSetup.deleteMany({ where: { businessId: fixture.businessId } });
     await db.auditLog.deleteMany({ where: { businessId: fixture.businessId } });
     for (const authUserId of fixture.authUserIds) {
@@ -72,6 +77,129 @@ afterAll(async () => {
 });
 
 describe.skipIf(!enabled)("PostgreSQL security integration", () => {
+  it("enforces business-scoped case-insensitive SKU uniqueness", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const fixture = await createFixture();
+    const category = await db.productCategory.create({
+      data: { businessId: fixture.business.id, name: `Plants ${randomUUID()}` },
+    });
+    const product = await db.product.create({
+      data: {
+        businessId: fixture.business.id,
+        categoryId: category.id,
+        name: "Integration plant",
+      },
+    });
+    await db.productVariant.create({
+      data: { businessId: fixture.business.id, productId: product.id, sku: "test-sku", name: "One" },
+    });
+
+    await expect(db.productVariant.create({
+      data: { businessId: fixture.business.id, productId: product.id, sku: "TEST-SKU", name: "Two" },
+    })).rejects.toThrow();
+    expect(await db.inventoryBalance.count({
+      where: { businessId: fixture.business.id, variant: { productId: product.id } },
+    })).toBe(1);
+  });
+
+  it("rejects cross-business product and variant relationships", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const first = await createFixture();
+    const second = await createFixture();
+    const category = await db.productCategory.create({
+      data: { businessId: second.business.id, name: `Plants ${randomUUID()}` },
+    });
+    const foreignProduct = await db.product.create({
+      data: {
+        businessId: second.business.id,
+        categoryId: category.id,
+        name: "Foreign product",
+      },
+    });
+
+    await expect(db.productVariant.create({
+      data: {
+        businessId: first.business.id,
+        productId: foreignProduct.id,
+        sku: `foreign-${randomUUID()}`,
+        name: "Invalid variant",
+      },
+    })).rejects.toThrow();
+  });
+
+  it("rolls back inventory balance, movement, and audit together", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const fixture = await createFixture();
+    const category = await db.productCategory.create({
+      data: { businessId: fixture.business.id, name: `Plants ${randomUUID()}` },
+    });
+    const product = await db.product.create({
+      data: {
+        businessId: fixture.business.id,
+        categoryId: category.id,
+        name: "Atomic test plant",
+      },
+    });
+    const variant = await db.productVariant.create({
+      data: {
+        businessId: fixture.business.id,
+        productId: product.id,
+        sku: `atomic-${randomUUID()}`,
+        name: "Small",
+      },
+    });
+    const context: AuthContext = {
+      userId: fixture.userId,
+      email: null,
+      businessId: fixture.business.id,
+      businessName: fixture.business.name,
+      branchIds: new Set([fixture.branch.id]),
+      permissions: new Set(),
+    };
+    const sourceId = randomUUID();
+
+    await expect(db.$transaction(async (tx) => {
+      await applyInventoryMovement(tx, context, {
+        branchId: fixture.branch.id,
+        productId: product.id,
+        variantId: variant.id,
+        type: "INTERNAL_PRODUCTION",
+        quantityChange: new Prisma.Decimal(4),
+        reason: "Integration rollback",
+        sourceType: "test",
+        sourceId,
+        idempotencyKey: randomUUID(),
+        originalAt: new Date(),
+      });
+      throw new Error("rollback inventory transaction");
+    })).rejects.toThrow("rollback inventory transaction");
+
+    const balance = await db.inventoryBalance.findUnique({
+      where: {
+        businessId_branchId_variantId: {
+          businessId: fixture.business.id,
+          branchId: fixture.branch.id,
+          variantId: variant.id,
+        },
+      },
+    });
+    expect(balance?.quantity.toString()).toBe("0");
+    expect(await db.inventoryMovement.count({ where: { businessId: fixture.business.id } })).toBe(0);
+    expect(await db.auditLog.count({
+      where: { businessId: fixture.business.id, entityType: "inventory_movement" },
+    })).toBe(0);
+    await expect(db.inventoryBalance.update({
+      where: {
+        businessId_branchId_variantId: {
+          businessId: fixture.business.id,
+          branchId: fixture.branch.id,
+          variantId: variant.id,
+        },
+      },
+      data: { quantity: new Prisma.Decimal(1) },
+    })).rejects.toThrow();
+  });
+
   it("rejects cross-business role and branch relationships", async () => {
     if (!db) throw new Error("Database integration tests are disabled.");
     const first = await createFixture();

@@ -11,6 +11,10 @@ describe("database security migration", () => {
     join(process.cwd(), "prisma/migrations/20261229000001_final_hardening/migration.sql"),
     "utf8",
   );
+  const inventoryMigration = readFileSync(
+    join(process.cwd(), "prisma/migrations/20261229000002_catalogue_inventory/migration.sql"),
+    "utf8",
+  );
 
   it("contains composite tenant foreign keys", () => {
     expect(migration).toContain("role_permissions_role_tenant_fk");
@@ -41,5 +45,24 @@ describe("database security migration", () => {
   it("blocks access to inactive branches in RLS", () => {
     expect(finalMigration).toContain("branch.is_active");
     expect(migration).toContain("can_access_branch");
+  });
+
+  it("adds tenant-composite catalogue and inventory constraints with branch RLS", () => {
+    expect(inventoryMigration).toContain("products_category_tenant_fk");
+    expect(inventoryMigration).toContain("product_variants_product_tenant_fk");
+    expect(inventoryMigration).toContain("inventory_movements_variant_product_tenant_fk");
+    expect(inventoryMigration).toContain("inventory_balances_branch_tenant_fk");
+    expect(inventoryMigration).toContain("public.can_access_branch");
+    expect(inventoryMigration).toContain("product_variants_business_id_sku_case_insensitive_key");
+    expect(inventoryMigration).toContain("inventory_movements_are_immutable");
+    expect(inventoryMigration).toContain("tenant_product_image_upload");
+    expect(inventoryMigration).toContain("can_manage_product_images");
+  });
+
+  it("seeds universal categories and inventory permissions for new businesses", () => {
+    expect(inventoryMigration).toContain("seed_product_categories_after_business_insert");
+    expect(inventoryMigration).toContain("'Soil and Growing Media'");
+    expect(inventoryMigration).toContain("'inventory.stocktake.approve'");
+    expect(inventoryMigration).toContain("grant_inventory_permissions_to_new_owner_role");
   });
 });

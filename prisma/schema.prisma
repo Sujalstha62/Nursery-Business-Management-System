@@ -15,6 +15,51 @@ enum BranchType {
   @@map("branch_type")
 }
 
+enum InventoryMovementType {
+  OPENING_STOCK
+  PURCHASE_RECEIPT
+  SALE
+  CUSTOMER_RETURN
+  DAMAGED
+  DEAD
+  ROTTEN
+  MISSING
+  INTERNAL_PRODUCTION
+  STOCK_ADJUSTMENT
+  TRANSFER_DISPATCH
+  TRANSFER_RECEIPT
+  REVERSAL
+
+  @@map("inventory_movement_type")
+}
+
+enum StockAdjustmentReason {
+  DAMAGED
+  DEAD
+  ROTTEN
+  MISSING
+  UNSUITABLE_FOR_SALE
+  STOCKTAKING
+  OTHER
+
+  @@map("stock_adjustment_reason")
+}
+
+enum InventoryWorkflowStatus {
+  PENDING
+  APPROVED
+  REJECTED
+
+  @@map("inventory_workflow_status")
+}
+
+enum ProductionCostStatus {
+  RECORDED
+  UNRECORDED
+
+  @@map("production_cost_status")
+}
+
 model Business {
   id        String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
   name      String
@@ -35,6 +80,16 @@ model Business {
   auditLogs            AuditLog[]
   applicationSettings  ApplicationSetting[]
   ownerSetup           BusinessOwnerSetup?
+  productCategories    ProductCategory[]
+  products             Product[]
+  productVariants      ProductVariant[]
+  inventoryBalances   InventoryBalance[]
+  inventoryMovements  InventoryMovement[]
+  stockAdjustments    StockAdjustment[]
+  stocktakeSessions   StocktakeSession[]
+  stocktakeLines      StocktakeLine[]
+  productionEntries   ProductionEntry[]
+  variantCostHistory  VariantCostHistory[]
 
   @@map("businesses")
 }
@@ -53,6 +108,12 @@ model Branch {
   assignments         UserBranchAssignment[]
   applicationSettings ApplicationSetting[]
   auditLogs           AuditLog[]
+  inventoryBalances   InventoryBalance[]
+  inventoryMovements  InventoryMovement[]
+  stockAdjustments    StockAdjustment[]
+  stocktakeSessions   StocktakeSession[]
+  productionEntries   ProductionEntry[]
+  variantCostHistory  VariantCostHistory[]
 
   @@unique([businessId, code])
   @@index([businessId, isActive])
@@ -75,6 +136,13 @@ model UserProfile {
   branches  UserBranchAssignment[]
   auditLogs AuditLog[]
   ownedBusiness BusinessOwnerSetup?
+  inventoryMovements InventoryMovement[]
+  createdAdjustments StockAdjustment[] @relation("StockAdjustmentCreator")
+  approvedAdjustments StockAdjustment[] @relation("StockAdjustmentApprover")
+  startedStocktakes StocktakeSession[] @relation("StocktakeStarter")
+  approvedStocktakes StocktakeSession[] @relation("StocktakeApprover")
+  countedStocktakeLines StocktakeLine[] @relation("StocktakeCounter")
+  productionEntries ProductionEntry[]
 
   @@index([businessId, isActive])
   @@unique([businessId, id])
@@ -203,6 +271,261 @@ model ApplicationSetting {
   @@index([businessId, branchId])
   @@index([businessId, key])
   @@map("application_settings")
+}
+
+model ProductCategory {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId  String   @map("business_id") @db.Uuid
+  name        String
+  description String?
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  business Business  @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  products Product[]
+
+  @@unique([businessId, id])
+  @@unique([businessId, name])
+  @@index([businessId, isActive, name])
+  @@map("product_categories")
+}
+
+model Product {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId  String   @map("business_id") @db.Uuid
+  categoryId  String   @map("category_id") @db.Uuid
+  name        String
+  description String?
+  imageUrl    String?  @map("image_url")
+  isActive    Boolean  @default(true) @map("is_active")
+  createdAt   DateTime @default(now()) @map("created_at")
+  updatedAt   DateTime @updatedAt @map("updated_at")
+
+  business Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  category ProductCategory @relation(fields: [businessId, categoryId], references: [businessId, id], onDelete: Restrict)
+  variants ProductVariant[]
+  movements InventoryMovement[]
+
+  @@unique([businessId, id])
+  @@index([businessId, categoryId, isActive])
+  @@index([businessId, name])
+  @@map("products")
+}
+
+model ProductVariant {
+  id           String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId   String   @map("business_id") @db.Uuid
+  productId    String   @map("product_id") @db.Uuid
+  sku          String
+  name         String
+  description  String?
+  imageUrl     String?  @map("image_url")
+  unit         String   @default("each")
+  purchaseCost Decimal? @map("purchase_cost") @db.Decimal(14, 4)
+  sellingPrice Decimal  @default(0) @map("selling_price") @db.Decimal(14, 4)
+  isDefault    Boolean  @default(false) @map("is_default")
+  isActive     Boolean  @default(true) @map("is_active")
+  createdAt    DateTime @default(now()) @map("created_at")
+  updatedAt    DateTime @updatedAt @map("updated_at")
+
+  business         Business               @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  product          Product                @relation(fields: [businessId, productId], references: [businessId, id], onDelete: Restrict)
+  balances         InventoryBalance[]
+  movements        InventoryMovement[]
+  adjustments      StockAdjustment[]
+  stocktakeLines   StocktakeLine[]
+  productionEntries ProductionEntry[]
+  costHistory      VariantCostHistory[]
+
+  @@unique([businessId, id])
+  @@unique([businessId, sku])
+  @@unique([businessId, productId, id])
+  @@index([businessId, productId, isActive])
+  @@index([businessId, name])
+  @@map("product_variants")
+}
+
+model InventoryBalance {
+  id               String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId       String   @map("business_id") @db.Uuid
+  branchId         String   @map("branch_id") @db.Uuid
+  variantId        String   @map("variant_id") @db.Uuid
+  quantity         Decimal  @default(0) @db.Decimal(14, 3)
+  lowStockThreshold Decimal @default(0) @map("low_stock_threshold") @db.Decimal(14, 3)
+  costedQuantity   Decimal  @default(0) @map("costed_quantity") @db.Decimal(14, 3)
+  averageCost      Decimal? @map("average_cost") @db.Decimal(14, 4)
+  lastMovementId   String?  @map("last_movement_id") @db.Uuid
+  updatedAt        DateTime @updatedAt @map("updated_at")
+
+  business Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch          @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  variant  ProductVariant  @relation(fields: [businessId, variantId], references: [businessId, id], onDelete: Restrict)
+
+  @@unique([businessId, branchId, variantId])
+  @@index([businessId, branchId, quantity])
+  @@index([businessId, variantId])
+  @@map("inventory_balances")
+}
+
+model InventoryMovement {
+  id                 String                @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId         String                @map("business_id") @db.Uuid
+  branchId           String                @map("branch_id") @db.Uuid
+  productId          String                @map("product_id") @db.Uuid
+  variantId          String                @map("variant_id") @db.Uuid
+  actorId            String                @map("actor_id") @db.Uuid
+  type               InventoryMovementType
+  quantityChange     Decimal               @map("quantity_change") @db.Decimal(14, 3)
+  previousQuantity   Decimal               @map("previous_quantity") @db.Decimal(14, 3)
+  newQuantity        Decimal               @map("new_quantity") @db.Decimal(14, 3)
+  unitCost           Decimal?              @map("unit_cost") @db.Decimal(14, 4)
+  sourceType         String?               @map("source_type")
+  sourceId           String?               @map("source_id") @db.Uuid
+  idempotencyKey     String                @map("idempotency_key")
+  originalAt         DateTime              @map("original_at")
+  recordedAt         DateTime              @default(now()) @map("recorded_at")
+  reason             String
+
+  business Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch         @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  product  Product        @relation(fields: [businessId, productId], references: [businessId, id], onDelete: Restrict)
+  variant  ProductVariant @relation(fields: [businessId, productId, variantId], references: [businessId, productId, id], onDelete: Restrict)
+  actor    UserProfile    @relation(fields: [businessId, actorId], references: [businessId, id], onDelete: Restrict)
+  stockAdjustment StockAdjustment? @relation("StockAdjustmentMovement")
+  productionEntry ProductionEntry? @relation("ProductionMovement")
+
+  @@unique([businessId, id])
+  @@unique([businessId, idempotencyKey])
+  @@index([businessId, branchId, recordedAt])
+  @@index([businessId, variantId, recordedAt])
+  @@index([businessId, sourceType, sourceId])
+  @@map("inventory_movements")
+}
+
+model StockAdjustment {
+  id             String                 @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId     String                 @map("business_id") @db.Uuid
+  branchId       String                 @map("branch_id") @db.Uuid
+  productId      String                 @map("product_id") @db.Uuid
+  variantId      String                 @map("variant_id") @db.Uuid
+  createdById    String                 @map("created_by_id") @db.Uuid
+  approvedById   String?                @map("approved_by_id") @db.Uuid
+  movementId     String?                @map("movement_id") @db.Uuid
+  quantityChange Decimal                @map("quantity_change") @db.Decimal(14, 3)
+  reason         StockAdjustmentReason
+  customReason   String?                @map("custom_reason")
+  remarks        String?
+  evidenceUrl    String?                @map("evidence_url")
+  status         InventoryWorkflowStatus @default(PENDING)
+  createdAt      DateTime               @default(now()) @map("created_at")
+  approvedAt     DateTime?              @map("approved_at")
+
+  business  Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch    Branch         @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  variant   ProductVariant @relation(fields: [businessId, productId, variantId], references: [businessId, productId, id], onDelete: Restrict)
+  creator   UserProfile    @relation("StockAdjustmentCreator", fields: [businessId, createdById], references: [businessId, id], onDelete: Restrict)
+  approver  UserProfile?   @relation("StockAdjustmentApprover", fields: [businessId, approvedById], references: [businessId, id], onDelete: Restrict)
+  movement  InventoryMovement? @relation("StockAdjustmentMovement", fields: [businessId, movementId], references: [businessId, id], onDelete: Restrict)
+
+  @@unique([businessId, id])
+  @@unique([businessId, movementId])
+  @@index([businessId, branchId, status, createdAt])
+  @@map("stock_adjustments")
+}
+
+model StocktakeSession {
+  id          String                  @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId  String                  @map("business_id") @db.Uuid
+  branchId    String                  @map("branch_id") @db.Uuid
+  startedById String                  @map("started_by_id") @db.Uuid
+  approvedById String?                @map("approved_by_id") @db.Uuid
+  status      InventoryWorkflowStatus @default(PENDING)
+  remarks     String?
+  startedAt   DateTime                @default(now()) @map("started_at")
+  submittedAt DateTime?               @map("submitted_at")
+  approvedAt  DateTime?               @map("approved_at")
+
+  business Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch         @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  starter  UserProfile    @relation("StocktakeStarter", fields: [businessId, startedById], references: [businessId, id], onDelete: Restrict)
+  approver UserProfile?   @relation("StocktakeApprover", fields: [businessId, approvedById], references: [businessId, id], onDelete: Restrict)
+  lines    StocktakeLine[]
+
+  @@unique([businessId, id])
+  @@index([businessId, branchId, status, startedAt])
+  @@map("stocktake_sessions")
+}
+
+model StocktakeLine {
+  id             String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId     String   @map("business_id") @db.Uuid
+  sessionId      String   @map("session_id") @db.Uuid
+  productId      String   @map("product_id") @db.Uuid
+  variantId      String   @map("variant_id") @db.Uuid
+  countedById    String?  @map("counted_by_id") @db.Uuid
+  systemQuantity Decimal  @map("system_quantity") @db.Decimal(14, 3)
+  countedQuantity Decimal? @map("counted_quantity") @db.Decimal(14, 3)
+  difference     Decimal? @db.Decimal(14, 3)
+  reason         String?
+  countedAt      DateTime? @map("counted_at")
+
+  business Business        @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  session  StocktakeSession @relation(fields: [businessId, sessionId], references: [businessId, id], onDelete: Restrict)
+  variant  ProductVariant  @relation(fields: [businessId, productId, variantId], references: [businessId, productId, id], onDelete: Restrict)
+  counter  UserProfile?    @relation("StocktakeCounter", fields: [businessId, countedById], references: [businessId, id], onDelete: Restrict)
+
+  @@unique([businessId, sessionId, variantId])
+  @@index([businessId, sessionId])
+  @@map("stocktake_lines")
+}
+
+model ProductionEntry {
+  id                String             @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId        String             @map("business_id") @db.Uuid
+  branchId          String             @map("branch_id") @db.Uuid
+  productId         String             @map("product_id") @db.Uuid
+  variantId         String             @map("variant_id") @db.Uuid
+  employeeId        String             @map("employee_id") @db.Uuid
+  movementId        String             @map("movement_id") @db.Uuid
+  quantityProduced  Decimal            @map("quantity_produced") @db.Decimal(14, 3)
+  productionDate    DateTime           @map("production_date")
+  totalBatchCost    Decimal?           @map("total_batch_cost") @db.Decimal(14, 4)
+  unitCost          Decimal?           @map("unit_cost") @db.Decimal(14, 4)
+  costStatus        ProductionCostStatus @map("cost_status")
+  remarks           String?
+  createdAt         DateTime           @default(now()) @map("created_at")
+
+  business Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch         @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  variant  ProductVariant @relation(fields: [businessId, productId, variantId], references: [businessId, productId, id], onDelete: Restrict)
+  employee UserProfile    @relation(fields: [businessId, employeeId], references: [businessId, id], onDelete: Restrict)
+  movement InventoryMovement @relation("ProductionMovement", fields: [businessId, movementId], references: [businessId, id], onDelete: Restrict)
+
+  @@unique([businessId, id])
+  @@unique([businessId, movementId])
+  @@index([businessId, branchId, productionDate])
+  @@map("production_entries")
+}
+
+model VariantCostHistory {
+  id          String   @id @default(dbgenerated("gen_random_uuid()")) @db.Uuid
+  businessId  String   @map("business_id") @db.Uuid
+  branchId    String?  @map("branch_id") @db.Uuid
+  variantId   String   @map("variant_id") @db.Uuid
+  sourceType  String   @map("source_type")
+  sourceId    String?  @map("source_id") @db.Uuid
+  quantity    Decimal? @db.Decimal(14, 3)
+  unitCost    Decimal? @map("unit_cost") @db.Decimal(14, 4)
+  recordedAt  DateTime @default(now()) @map("recorded_at")
+
+  business Business       @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  branch   Branch?        @relation(fields: [businessId, branchId], references: [businessId, id], onDelete: Restrict)
+  variant  ProductVariant @relation(fields: [businessId, variantId], references: [businessId, id], onDelete: Restrict)
+
+  @@index([businessId, variantId, recordedAt])
+  @@index([businessId, branchId, recordedAt])
+  @@map("variant_cost_history")
 }
 
 model BusinessOwnerSetup {
