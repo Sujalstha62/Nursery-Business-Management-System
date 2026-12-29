@@ -10,7 +10,11 @@ export type AuditInput = {
   metadata?: Prisma.InputJsonObject;
 };
 
-export async function writeAuditLog(context: AuthContext, input: AuditInput) {
+export async function writeAuditLog(
+  context: AuthContext,
+  input: AuditInput,
+  database: Prisma.TransactionClient | typeof prisma = prisma,
+) {
   if (!input.action || !input.entityType || !input.entityId) {
     throw new Error("Invalid audit record");
   }
@@ -18,7 +22,7 @@ export async function writeAuditLog(context: AuthContext, input: AuditInput) {
     throw new Error("Audit branch is outside the authenticated branch scope");
   }
 
-  return prisma.auditLog.create({
+  return database.auditLog.create({
     data: {
       businessId: context.businessId,
       actorId: context.userId,
@@ -29,4 +33,16 @@ export async function writeAuditLog(context: AuthContext, input: AuditInput) {
       metadata: input.metadata ?? {},
     },
   });
+}
+
+export async function withAuditedTenantTransaction<T>(
+  context: AuthContext,
+  operation: (
+    tx: Prisma.TransactionClient,
+    audit: (input: AuditInput) => ReturnType<typeof writeAuditLog>,
+  ) => Promise<T>,
+) {
+  return prisma.$transaction((tx) =>
+    operation(tx, (input) => writeAuditLog(context, input, tx)),
+  );
 }

@@ -1,5 +1,4 @@
 import { AppShell } from "@/components/layout/app-shell";
-import { prisma } from "@/lib/prisma";
 import { redirect } from "next/navigation";
 import {
   InactiveAccountError,
@@ -7,6 +6,7 @@ import {
   requireAuthContext,
   UnauthenticatedError,
 } from "@/lib/auth/context";
+import { findAccessibleBranches } from "@/lib/tenant-db";
 
 export default async function DashboardPage() {
   let context;
@@ -19,13 +19,7 @@ export default async function DashboardPage() {
     redirect("/login?error=config");
   }
 
-  const assignedBranches = await prisma.branch.findMany({
-    where: {
-      businessId: context.businessId,
-      id: { in: [...context.branchIds] },
-      isActive: true,
-    },
-  });
+  const assignedBranches = await findAccessibleBranches(context);
 
   return (
     <AppShell email={context.email}>

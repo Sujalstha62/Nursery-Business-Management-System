@@ -1,71 +1,70 @@
 # The Evergreen Nursery
 
-Production-oriented foundation for a multi-business nursery management application.
+Phase 1 provides the secure application and database foundation only. It does not implement catalogue, inventory, purchasing, sales, finance, accounting, payroll, reports, or operational dashboards.
 
-This phase implements:
-- Next.js App Router, React, TypeScript and Tailwind UI foundation
-- Supabase authentication and server-verified sessions
-- Active employee profile and business checks
-- Branch assignments and server-side permission checks
-- Multi-tenant Prisma models and RLS migration
-- Composite tenant foreign keys
-- Owner bootstrap route
-- Audit service foundation
-- Regional NPR / en-NP / Asia/Kathmandu defaults
-- Static PWA shell caching, safe logout cache clearing and scoped IndexedDB structure
+## Foundation included
 
-It does not implement purchasing, sales, inventory, suppliers, customers, finance, accounting, payroll or operational reports.
+- Next.js App Router, React, TypeScript and Tailwind
+- Supabase Auth sessions validated server-side
+- Active employee/business membership and configurable role permissions
+- Tenant- and branch-scoped server helpers
+- PostgreSQL composite tenant foreign keys and Supabase RLS
+- Serialized one-time owner onboarding with persistent database enforcement
+- Supabase Auth/profile referential integrity
+- Transaction-compatible audit writer
+- NPR, English (Nepal), and Asia/Kathmandu defaults
+- Static PWA shell and account/business-scoped IndexedDB foundation
 
-## Stack
+This is a foundation, not a claim of production readiness. No live PostgreSQL/Supabase integration database is configured in this workspace.
 
-- Next.js App Router
-- React and TypeScript
-- Tailwind CSS
-- Supabase Auth and PostgreSQL
-- Prisma
-- Supabase Row Level Security
-- PWA service worker and IndexedDB
+## Environment setup
 
-## Environment
+Copy `.env.example` to `.env.local` and replace placeholders with values from your Supabase project.
 
-Copy `.env.example` to `.env.local`. Public variables are browser-safe. The following server variables must remain secret:
-- `SUPABASE_SERVICE_ROLE_KEY`
-- `DATABASE_URL`
-- `DIRECT_URL`
-- `OWNER_SETUP_TOKEN`
+| Variable | Use | Exposure |
+| --- | --- | --- |
+| `NEXT_PUBLIC_SUPABASE_URL` | Supabase project URL | Browser and server |
+| `NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY` | Publishable Supabase key | Browser and server |
+| `SUPABASE_SERVICE_ROLE_KEY` | Server-only Auth Admin API for initial owner creation | Server only |
+| `OWNER_SETUP_TOKEN` | One-time owner bootstrap secret | Server only |
+| `DATABASE_URL` | Prisma application connection (prefer Supabase pooler) | Server only |
+| `DIRECT_URL` | Direct PostgreSQL connection for migrations | Server only |
+| `TEST_DATABASE_URL` | Optional isolated PostgreSQL integration-test database | Test process only |
+| `RUN_DATABASE_INTEGRATION_TESTS` | Explicit integration-test opt-in (`0` or `1`) | Test process only |
+| `NODE_ENV` | Set by Next.js (`development`, `production`, or `test`) | Runtime-managed |
 
-Never expose the service-role key or setup token in client code.
-
-Generate `OWNER_SETUP_TOKEN` with a long random value, for example:
+Never prefix server secrets with `NEXT_PUBLIC_`, commit `.env.local`, or send the service-role key/setup token to a browser. Generate a high-entropy setup token, for example:
 
 ```powershell
 [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(48))
 ```
 
-## Database setup
+`x-real-ip` is used as the owner-bootstrap rate-limit key. Configure the trusted reverse proxy to overwrite/strip forwarded IP headers; do not trust client-supplied forwarding headers directly at the edge.
 
-1. Create a Supabase project.
-2. Configure the environment variables.
-3. Install dependencies and generate Prisma Client:
+## Database migrations
+
+Use a Supabase PostgreSQL database with its standard `auth` schema and `anon` / `authenticated` roles. Disable public user sign-ups in Supabase Auth settings. Employees should be provisioned only through future authenticated server-side workflows; an Auth user without an active employee profile is denied access. Install dependencies and apply migrations:
 
 ```powershell
 npm install
 npx prisma generate
+npm run db:validate
+npm run db:migrate
 ```
 
-4. Apply both migrations:
+Migrations are append-only:
 
-```powershell
-npx prisma migrate deploy
-```
+- `prisma/migrations/20261228000000_foundation`
+- `prisma/migrations/20261229000000_security_remediation`
+- `prisma/migrations/20261229000001_final_hardening`
 
-The migrations are under `prisma/migrations/20261228000000_foundation` and `prisma/migrations/20261229000000_security_remediation`. They can also be run in the Supabase SQL Editor if SQL migration execution is preferred.
+The final migration checks for existing orphan profiles or multiple owners before adding integrity constraints; it raises an error without deleting records if reconciliation is required. Do not edit migrations already applied to an environment. Back up the database before upgrades and resolve any migration precondition errors explicitly.
 
-Prisma uses `DATABASE_URL` for normal operations and `DIRECT_URL` for migrations/direct connections. Do not grant application users or browser code service-role access.
+`DATABASE_URL` and `DIRECT_URL` are server-side credentials. Prisma uses the privileged connection configured there; Prisma queries do **not** automatically receive Supabase RLS protection. Application queries must use authenticated server context and tenant-scoped helpers. RLS is an additional boundary for Supabase client access, not a substitute for server-side Prisma filtering.
 
-## First owner setup
+## One-time owner onboarding
 
-After the migrations are applied, configure `OWNER_SETUP_TOKEN` and call the server-only setup route once:
+After migrations are applied, set `OWNER_SETUP_TOKEN` and send a single POST request to `/api/setup-owner`:
 
 ```powershell
 $body = @{
@@ -83,19 +82,37 @@ Invoke-RestMethod `
   -Body $body
 ```
 
-The route:
-- rejects missing or invalid setup configuration
-- validates the one-time token in constant-time comparison
-- creates the Supabase Auth identity
-- creates the active employee profile
-- assigns the seeded owner role
-- assigns Branch A and Branch B
-- removes the Auth identity if database setup fails
-- rejects duplicate owner setup
+The server validates input and the one-time token, applies a database-backed per-IP attempt limit, and takes a PostgreSQL transaction-level advisory lock before checking setup state. It creates the Supabase Auth identity, employee profile, owner role, and initial branch assignments in a transaction. The database owner-setup row and owner-role trigger enforce a single permanent owner even if requests race or bypass the HTTP route. Failed DB creation triggers an Auth-user cleanup attempt; cleanup failure is logged without exposing credentials and returns a support-required error. The database prevents direct profile deletion; use account deactivation for routine offboarding. Auth deletion cascades to the profile when no retained audit/owner references prevent deletion.
 
-Remove `OWNER_SETUP_TOKEN` after onboarding or rotate it immediately. This route is server-only and never receives or exposes `SUPABASE_SERVICE_ROLE_KEY`.
+Remove or rotate `OWNER_SETUP_TOKEN` immediately after setup. Subsequent requests are rejected after the persistent owner setup record is created. Do not create owners using browser-provided business/user IDs or service-role calls from client code.
+
+## Tenant and branch access model
+
+Every request must derive identity with Supabase `getUser()` and load an active `user_profiles` record. A missing/inactive profile or inactive business is denied. Tenant/business IDs are derived from that profile; client-provided IDs are never proof of membership.
+
+- Owners are granted all **active** branches in their business dynamically, including branches added after onboarding.
+- Managers and employees receive only their currently active, explicitly assigned branch IDs.
+- Branch-specific operations must call `requireAuthContext(branchId)` or `requireBranch(context, branchId)` before database access.
+- Use `tenantScope`, `tenantWhere`, `branchTenantWhere`, `findAccessibleBranches`, and `withTenantTransaction` from `src/lib/tenant-db.ts` for tenant-scoped query construction.
+- Composite foreign keys reject cross-business role, permission, profile, branch, assignment, audit and setting relationships.
+- RLS checks active membership and branch access; owners can access active branches and other users remain assignment-scoped.
+- Inactive branches are excluded from server context and database branch RLS access even when old assignments remain.
+
+For new route handlers and server actions, derive context once with `requireAuthContext()`, enforce permissions with `requirePermission()`, and apply tenant/branch scope in every Prisma query and mutation. Never accept `userId` or `businessId` from request payloads as authority.
+
+## Audit logging
+
+Use `writeAuditLog(context, input, tx)` when an audit record belongs to an existing Prisma transaction, or `withAuditedTenantTransaction(context, callback)` to provide a transaction-bound audit writer. The actor/business are taken from the authenticated context, branch scope is checked, and timestamps are generated by PostgreSQL. RLS and database grants prevent ordinary Supabase roles from changing/deleting audit history. Do not create audit events without a real business operation.
+
+## Offline limits
+
+The service worker only caches the explicitly approved public `/manifest.webmanifest` resource, only when the response is successful and not marked `private` or `no-store`. It does not cache HTML, authenticated pages, API/auth responses, arbitrary images, or user-specific data. Offline fallback is limited to that approved static manifest.
+
+IndexedDB database names are versioned and scoped to account plus business. Logout clears app auth cookies, matching Supabase local-storage entries, app IndexedDB databases, and `evergreen-*` caches where supported. This is a safe foundation only; there is no offline transaction queue, sync engine, or offline business workflow.
 
 ## Local development
+
+Use Node.js 22.18 or newer and npm. (The available Node.js 22.17.1 also passed the project build/tests but emitted engine warnings for transitive tooling dependencies.)
 
 ```powershell
 npm run dev
@@ -103,26 +120,22 @@ npm run dev
 
 Open `http://localhost:3000/login`.
 
-## Validation
+## Tests and validation
+
+Unit tests use isolated mocks and execute service-worker logic in a VM:
 
 ```powershell
-npm run db:validate
-npx prisma generate
 npm test
 npm run lint
 npm run build
 ```
 
-## Security model
+PostgreSQL integration tests are separate and are skipped unless both `TEST_DATABASE_URL` and `RUN_DATABASE_INTEGRATION_TESTS=1` are set:
 
-Protected routes validate the Supabase session with `getUser()` and load active employee profile, business, role, permission and branch state in `src/lib/auth/context.ts`.
+```powershell
+$env:TEST_DATABASE_URL = "postgresql://<test-user>:<password>@<test-host>:5432/<isolated-test-db>"
+$env:RUN_DATABASE_INTEGRATION_TESTS = "1"
+npm run test:integration
+```
 
-Every future server action or route handler must derive tenant context from this mechanism rather than from browser-supplied user or business IDs.
-
-Prisma queries must additionally apply `businessId` and, for branch operations, `branchId` filters. Composite foreign keys prevent role, permission, branch, user and setting relationships from crossing businesses. Supabase RLS provides an additional read boundary, but Prisma service/database connections must not be assumed to inherit RLS.
-
-Audit writes must use `src/lib/audit.ts`. Audit rows record the server-derived actor, business, optional branch, action, entity type, entity ID and metadata; RLS grants no ordinary authenticated insert/update/delete policies.
-
-## Offline status
-
-The service worker caches only selected static shell assets and explicitly refuses HTML, `/api/*` and `/auth/*` requests. It is not a full offline application and does not cache dashboard or login responses. IndexedDB databases are scoped by account and business, but no operational transaction queue engine is implemented yet.
+The integration target must be a disposable, isolated Supabase PostgreSQL database with all migrations already applied and permission to create/delete test Auth users and records. Tests use unique fixtures and clean them up. Never point it at development or production data. The repository cannot claim PostgreSQL constraints/RLS passed unless these tests actually run against that database.

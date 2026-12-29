@@ -34,6 +34,7 @@ model Business {
   branchAssignments    UserBranchAssignment[]
   auditLogs            AuditLog[]
   applicationSettings  ApplicationSetting[]
+  ownerSetup           BusinessOwnerSetup?
 
   @@map("businesses")
 }
@@ -73,6 +74,7 @@ model UserProfile {
   roles     UserRole[]
   branches  UserBranchAssignment[]
   auditLogs AuditLog[]
+  ownedBusiness BusinessOwnerSetup?
 
   @@index([businessId, isActive])
   @@unique([businessId, id])
@@ -201,4 +203,25 @@ model ApplicationSetting {
   @@index([businessId, branchId])
   @@index([businessId, key])
   @@map("application_settings")
+}
+
+model BusinessOwnerSetup {
+  businessId  String   @id @map("business_id") @db.Uuid
+  ownerUserId String   @map("owner_user_id") @db.Uuid
+  completedAt DateTime @default(now()) @map("completed_at")
+
+  business Business    @relation(fields: [businessId], references: [id], onDelete: Cascade)
+  owner    UserProfile @relation(fields: [businessId, ownerUserId], references: [businessId, id], onDelete: Restrict)
+
+  @@unique([businessId, ownerUserId])
+  @@map("business_owner_setup")
+}
+
+model OwnerSetupRateLimit {
+  keyHash         String   @id @map("key_hash")
+  windowStartedAt DateTime @default(now()) @map("window_started_at")
+  attemptCount    Int      @default(1) @map("attempt_count")
+  updatedAt       DateTime @updatedAt @map("updated_at")
+
+  @@map("owner_setup_rate_limits")
 }

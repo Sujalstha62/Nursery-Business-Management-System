@@ -3,6 +3,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 const mocks = vi.hoisted(() => ({
   getUser: vi.fn(),
   findUnique: vi.fn(),
+  findMany: vi.fn(),
 }));
 
 vi.mock("@/lib/supabase/server", () => ({
@@ -10,7 +11,10 @@ vi.mock("@/lib/supabase/server", () => ({
 }));
 
 vi.mock("@/lib/prisma", () => ({
-  prisma: { userProfile: { findUnique: mocks.findUnique } },
+  prisma: {
+    userProfile: { findUnique: mocks.findUnique },
+    branch: { findMany: mocks.findMany },
+  },
 }));
 
 import {
@@ -84,5 +88,25 @@ describe("server-side authentication context", () => {
     });
     const context = await requireAuthContext();
     expect(() => requirePermission(context, "purchases.view")).toThrow("Permission denied");
+  });
+
+  it("does not honor an assignment to an inactive branch", async () => {
+    mocks.getUser.mockResolvedValue({
+      data: { user: { id: "user-1", email: "a@example.com" } },
+      error: null,
+    });
+    mocks.findUnique.mockResolvedValue({
+      id: "user-1",
+      businessId: "business-1",
+      isActive: true,
+      business: { id: "business-1", name: "Test", isActive: true },
+      branches: [{
+        branchId: "closed-branch",
+        branch: { id: "closed-branch", isActive: false },
+      }],
+      roles: [],
+    });
+
+    await expect(requireAuthContext("closed-branch")).rejects.toThrow("not assigned");
   });
 });

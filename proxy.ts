@@ -1,10 +1,12 @@
 import { NextResponse, type NextRequest } from "next/server";
 import { createServerClient } from "@supabase/ssr";
 
-export async function middleware(request: NextRequest) {
+export async function proxy(request: NextRequest) {
+  const pathname = request.nextUrl.pathname;
   const url = process.env.NEXT_PUBLIC_SUPABASE_URL;
   const key = process.env.NEXT_PUBLIC_SUPABASE_PUBLISHABLE_KEY;
   if (!url || !key) {
+    if (pathname === "/auth/logout") return NextResponse.next();
     return new NextResponse(
       "Authentication is not configured. The application cannot safely continue.",
       { status: 503, headers: { "Cache-Control": "no-store" } },
@@ -25,8 +27,11 @@ export async function middleware(request: NextRequest) {
   });
 
   const { data } = await supabase.auth.getUser();
-  const pathname = request.nextUrl.pathname;
-  const publicPath = pathname === "/login" || pathname.startsWith("/auth/");
+  const publicPath =
+    pathname === "/login" ||
+    pathname === "/auth/callback" ||
+    pathname === "/auth/logout" ||
+    pathname === "/api/setup-owner";
 
   if (!data.user && !publicPath) {
     const loginUrl = request.nextUrl.clone();

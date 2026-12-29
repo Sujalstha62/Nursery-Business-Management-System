@@ -3,6 +3,7 @@ import { timingSafeEqual } from "node:crypto";
 import { createClient } from "@supabase/supabase-js";
 import { z } from "zod";
 import { prisma } from "@/lib/prisma";
+import { consumeOwnerSetupAttempt } from "@/lib/auth/setup-rate-limit";
 
 const setupSchema = z.object({
   setupToken: z.string().min(32),
@@ -26,9 +27,27 @@ export async function POST(request: NextRequest) {
   const serviceRoleKey = process.env.SUPABASE_SERVICE_ROLE_KEY;
   const setupToken = process.env.OWNER_SETUP_TOKEN;
 
-  if (!url || !serviceRoleKey || !setupToken) {
+  if (!url || !serviceRoleKey || !setupToken || setupToken.length < 32) {
     return NextResponse.json(
       { error: "Server setup is not configured." },
+      { status: 503, headers: { "Cache-Control": "no-store" } },
+    );
+  }
+
+  const ip =
+    request.headers.get("x-real-ip")?.trim() ||
+    request.headers.get("x-forwarded-for")?.split(",").at(-1)?.trim() ||
+    "unknown";
+  try {
+    if (!(await consumeOwnerSetupAttempt(ip, setupToken))) {
+      return NextResponse.json(
+        { error: "Too many setup attempts. Try again later." },
+        { status: 429, headers: { "Cache-Control": "no-store", "Retry-After": "900" } },
+      );
+    }
+  } catch {
+    return NextResponse.json(
+      { error: "Owner setup is temporarily unavailable." },
       { status: 503, headers: { "Cache-Control": "no-store" } },
     );
   }
@@ -47,36 +66,23 @@ export async function POST(request: NextRequest) {
     );
   }
 
-  const existingOwner = await prisma.userRole.count({
-    where: {
-      businessId: EVERGREEN_BUSINESS_ID,
-      role: { key: "owner" },
-    },
-  });
-  if (existingOwner > 0) {
-    return NextResponse.json(
-      { error: "Owner setup has already been completed." },
-      { status: 409, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-
   const admin = createClient(url, serviceRoleKey, {
     auth: { persistSession: false, autoRefreshToken: false },
   });
-  const { data, error } = await admin.auth.admin.createUser({
-    email: parsed.data.email,
-    password: parsed.data.password,
-    email_confirm: true,
-  });
-  if (error || !data.user) {
-    return NextResponse.json(
-      { error: "Could not create the authentication account." },
-      { status: 400, headers: { "Cache-Control": "no-store" } },
-    );
-  }
-
+  let authUserId: string | null = null;
+  let setupAlreadyComplete = false;
+  let cleanupFailed = false;
   try {
     await prisma.$transaction(async (tx) => {
+      await tx.$queryRaw`SELECT pg_advisory_xact_lock(hashtext(${EVERGREEN_BUSINESS_ID}))`;
+      const existingSetup = await tx.businessOwnerSetup.findUnique({
+        where: { businessId: EVERGREEN_BUSINESS_ID },
+      });
+      if (existingSetup) {
+        setupAlreadyComplete = true;
+        throw new Error("OWNER_SETUP_COMPLETE");
+      }
+
       const ownerRole = await tx.role.findUnique({
         where: {
           businessId_key: {
@@ -91,6 +97,14 @@ export async function POST(request: NextRequest) {
         where: { businessId: EVERGREEN_BUSINESS_ID, code: { in: ["A", "B"] }, isActive: true },
       });
       if (branches.length !== 2) throw new Error("OWNER_BRANCHES_MISSING");
+
+      const { data, error } = await admin.auth.admin.createUser({
+        email: parsed.data.email,
+        password: parsed.data.password,
+        email_confirm: true,
+      });
+      if (error || !data.user) throw new Error("AUTH_USER_CREATE_FAILED");
+      authUserId = data.user.id;
 
       await tx.userProfile.create({
         data: {
@@ -116,11 +130,31 @@ export async function POST(request: NextRequest) {
         })),
         skipDuplicates: true,
       });
-    });
+    }, { maxWait: 10_000, timeout: 60_000 });
   } catch {
-    await admin.auth.admin.deleteUser(data.user.id);
+    if (authUserId) {
+      const { error: cleanupError } = await admin.auth.admin.deleteUser(authUserId);
+      if (cleanupError) {
+        cleanupFailed = true;
+        console.error("owner_setup_auth_cleanup_failed", {
+          status: cleanupError.status,
+        });
+      }
+    }
+    if (setupAlreadyComplete) {
+      return NextResponse.json(
+        { error: "Owner setup has already been completed." },
+        { status: 409, headers: { "Cache-Control": "no-store" } },
+      );
+    }
     return NextResponse.json(
-      { error: "Could not complete owner setup. The authentication account was removed." },
+      {
+        error: cleanupFailed
+          ? "Owner setup could not be completed. Contact support before retrying."
+          : authUserId
+            ? "Could not complete owner setup. Any newly created authentication account was removed."
+            : "Could not create the authentication account or complete owner setup.",
+      },
       { status: 500, headers: { "Cache-Control": "no-store" } },
     );
   }

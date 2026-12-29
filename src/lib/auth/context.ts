@@ -1,6 +1,7 @@
 import { prisma } from "@/lib/prisma";
 import { createSupabaseServerClient } from "@/lib/supabase/server";
 import type { PermissionKey } from "@/lib/auth/permissions";
+import { resolveBranchAccess } from "@/lib/auth/branch-access";
 
 export class AuthError extends Error {}
 export class UnauthenticatedError extends AuthError {}
@@ -40,7 +41,10 @@ export async function requireAuthContext(branchId?: string): Promise<AuthContext
     throw new InactiveAccountError("Employee or business is inactive");
   }
 
-  const branchIds = new Set(
+  const isOwner = profile.roles.some(({ role }) => role.key === "owner");
+  const branchIds = await resolveBranchAccess(
+    profile.businessId,
+    isOwner,
     profile.branches
       .filter(({ branch }) => branch.isActive)
       .map(({ branchId: assignedBranchId }) => assignedBranchId),
