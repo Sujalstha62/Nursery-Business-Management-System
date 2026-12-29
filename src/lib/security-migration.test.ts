@@ -19,6 +19,10 @@ describe("database security migration", () => {
     join(process.cwd(), "prisma/migrations/20261229000003_phase2_remediation/migration.sql"),
     "utf8",
   );
+  const purchasingMigration = readFileSync(
+    join(process.cwd(), "prisma/migrations/20261229000004_purchasing/migration.sql"),
+    "utf8",
+  );
 
   it("contains composite tenant foreign keys", () => {
     expect(migration).toContain("role_permissions_role_tenant_fk");
@@ -86,5 +90,18 @@ describe("database security migration", () => {
     expect(remediationMigration).toContain("seed_phase2_financial_permissions_after_business_insert");
     expect(remediationMigration).toContain("'products.price.change'");
     expect(remediationMigration).toContain("'products.cost.change'");
+  });
+
+  it("adds tenant-composite purchasing records, immutable postings, and granular permissions", () => {
+    expect(purchasingMigration).toContain("purchases_supplier_fk");
+    expect(purchasingMigration).toContain("purchase_lines_variant_fk");
+    expect(purchasingMigration).toContain("supplier_payment_allocations_purchase_fk");
+    expect(purchasingMigration).toContain("purchases_status_guard");
+    expect(purchasingMigration).toContain("purchase_payables_require_full_receipt");
+    expect(purchasingMigration).toContain("supplier_payments_are_immutable");
+    expect(purchasingMigration).toContain("public.can_access_branch(business_id, branch_id)");
+    expect(purchasingMigration).toContain("'purchases.receive'");
+    expect(purchasingMigration).toContain("'supplier_payments.reverse'");
+    expect(purchasingMigration).toContain("grant_purchasing_permissions_to_owner");
   });
 });

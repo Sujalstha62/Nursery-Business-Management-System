@@ -7,6 +7,16 @@ import { recordProductionEntry } from "@/lib/inventory/production";
 import { applyInventoryMovement } from "@/lib/inventory/service";
 import { InventoryIdempotencyConflictError } from "@/lib/inventory/movement-idempotency";
 import type { AuthContext } from "@/lib/auth/context";
+import {
+  correctReceivedPurchase,
+  createPurchaseDraft,
+  decidePurchase,
+  receivePurchase,
+  recordSupplierPayment,
+  reverseSupplierPayment,
+  submitPurchase,
+} from "@/lib/purchasing/service";
+import { calculateOutstandingAmount } from "@/lib/purchasing/balances";
 
 const databaseUrl = process.env.TEST_DATABASE_URL;
 const enabled = process.env.RUN_DATABASE_INTEGRATION_TESTS === "1" && !!databaseUrl;
@@ -643,6 +653,275 @@ describe.skipIf(!enabled)("PostgreSQL security integration", () => {
     expect(await db.businessOwnerSetup.count({
       where: { businessId: fixture.business.id },
     })).toBe(1);
+  });
+
+  it("keeps purchase approval separate from receipt and reverses payment and receipt history safely", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const fixture = await createFixture();
+    const context: AuthContext = {
+      userId: fixture.userId,
+      email: null,
+      businessId: fixture.business.id,
+      businessName: fixture.business.name,
+      branchIds: new Set([fixture.branch.id]),
+      permissions: new Set([
+        "purchases.create",
+        "purchases.submit",
+        "purchases.approve",
+        "purchases.receive",
+        "purchases.correct",
+        "supplier_payments.record",
+        "supplier_payments.reverse",
+      ]),
+    };
+
+    await expect(db.$transaction(async (tx) => {
+      const supplier = await tx.supplier.create({
+        data: {
+          businessId: fixture.business.id,
+          name: "Purchasing integration supplier",
+          nameNormalized: "purchasing integration supplier",
+        },
+      });
+      const inactiveSupplier = await tx.supplier.create({
+        data: {
+          businessId: fixture.business.id,
+          name: "Inactive integration supplier",
+          nameNormalized: "inactive integration supplier",
+          isActive: false,
+        },
+      });
+      const category = await tx.productCategory.create({
+        data: { businessId: fixture.business.id, name: `Purchasing ${randomUUID()}` },
+      });
+      const product = await tx.product.create({
+        data: { businessId: fixture.business.id, categoryId: category.id, name: "Purchase plant" },
+      });
+      const variant = await tx.productVariant.create({
+        data: {
+          businessId: fixture.business.id,
+          productId: product.id,
+          sku: `purchase-${randomUUID()}`,
+          name: "Small pot",
+        },
+      });
+      const otherProduct = await tx.product.create({
+        data: { businessId: fixture.business.id, categoryId: category.id, name: "Different purchase plant" },
+      });
+      const otherVariant = await tx.productVariant.create({
+        data: {
+          businessId: fixture.business.id,
+          productId: otherProduct.id,
+          sku: `purchase-${randomUUID()}`,
+          name: "Other pot",
+        },
+      });
+      const invoiceDate = new Date("2026-12-29T00:00:00.000Z");
+      const draftInput = {
+        supplierId: supplier.id,
+        branchId: fixture.branch.id,
+        supplierInvoiceNumber: `PI-${randomUUID()}`,
+        invoiceDate,
+        dueDate: new Date("2027-01-15T00:00:00.000Z"),
+        discount: new Prisma.Decimal("5"),
+        additionalCharges: new Prisma.Decimal("5"),
+        attachmentReference: null,
+        remarks: "Integration purchase",
+        lines: [{
+          productId: product.id,
+          variantId: variant.id,
+          quantity: 4,
+          unitRate: new Prisma.Decimal("25"),
+        }],
+      };
+      await expect(createPurchaseDraft(tx, context, {
+        ...draftInput,
+        supplierId: inactiveSupplier.id,
+      })).rejects.toThrow(/active supplier/i);
+      await expect(createPurchaseDraft(tx, {
+        ...context,
+        permissions: new Set(),
+      }, draftInput)).rejects.toThrow();
+      await expect(createPurchaseDraft(tx, {
+        ...context,
+        branchIds: new Set(),
+      }, draftInput)).rejects.toThrow();
+      await expect(createPurchaseDraft(tx, context, {
+        ...draftInput,
+        supplierInvoiceNumber: `INVALID-${randomUUID()}`,
+        lines: [{
+          productId: product.id,
+          variantId: otherVariant.id,
+          quantity: 1,
+          unitRate: new Prisma.Decimal("1"),
+        }],
+      })).rejects.toThrow(/active product and matching variant/i);
+
+      const rejected = await createPurchaseDraft(tx, context, {
+        ...draftInput,
+        supplierInvoiceNumber: `REJECT-${randomUUID()}`,
+      });
+      await submitPurchase(tx, context, rejected.id);
+      await decidePurchase(tx, context, rejected.id, "reject", "Price not accepted");
+      expect(await tx.inventoryMovement.count({
+        where: { businessId: fixture.business.id },
+      })).toBe(0);
+      expect(await tx.purchasePayable.count({
+        where: { businessId: fixture.business.id },
+      })).toBe(0);
+
+      const purchase = await createPurchaseDraft(tx, context, draftInput);
+      expect(purchase.total.toFixed(4)).toBe("100.0000");
+      expect(await tx.inventoryBalance.count({
+        where: { businessId: fixture.business.id, variantId: variant.id },
+      })).toBe(0);
+      await submitPurchase(tx, context, purchase.id);
+      expect(await tx.inventoryBalance.count({
+        where: { businessId: fixture.business.id, variantId: variant.id },
+      })).toBe(0);
+      await decidePurchase(tx, context, purchase.id, "approve");
+      expect(await tx.purchasePayable.count({
+        where: { businessId: fixture.business.id, purchaseId: purchase.id },
+      })).toBe(0);
+
+      const receipt = await receivePurchase(tx, context, purchase.id);
+      expect(receipt.purchaseId).toBe(purchase.id);
+      const balanceKey = {
+        businessId_branchId_variantId: {
+          businessId: fixture.business.id,
+          branchId: fixture.branch.id,
+          variantId: variant.id,
+        },
+      };
+      expect(await tx.inventoryBalance.findUniqueOrThrow({
+        where: balanceKey,
+        select: { quantity: true, averageCost: true },
+      })).toEqual({ quantity: 4, averageCost: new Prisma.Decimal("25.0000") });
+      expect(await tx.purchasePayable.findUnique({
+        where: { businessId_purchaseId: { businessId: fixture.business.id, purchaseId: purchase.id } },
+      })).toMatchObject({ amount: new Prisma.Decimal("100.0000") });
+      await expect(receivePurchase(tx, context, purchase.id)).rejects.toThrow(/received once/i);
+      expect(await tx.inventoryMovement.count({
+        where: { businessId: fixture.business.id, sourceType: "purchase", sourceId: purchase.id },
+      })).toBe(1);
+
+      const paymentDate = new Date("2026-12-29T00:00:00.000Z");
+      const firstPaymentInput = {
+        supplierId: supplier.id,
+        branchId: fixture.branch.id,
+        paymentDate,
+        amount: new Prisma.Decimal("30"),
+        method: "Cash",
+        referenceNumber: "cash-1",
+        remarks: null,
+        idempotencyKey: randomUUID(),
+        allocations: [{ purchaseId: purchase.id, amount: new Prisma.Decimal("30") }],
+      };
+      await expect(recordSupplierPayment(tx, context, {
+        ...firstPaymentInput,
+        amount: new Prisma.Decimal("101"),
+        allocations: [{ purchaseId: purchase.id, amount: new Prisma.Decimal("101") }],
+      })).rejects.toThrow(/outstanding balance/i);
+      const firstPayment = await recordSupplierPayment(tx, context, firstPaymentInput);
+      const replay = await recordSupplierPayment(tx, context, firstPaymentInput);
+      expect(replay.id).toBe(firstPayment.id);
+      const secondPayment = await recordSupplierPayment(tx, context, {
+        ...firstPaymentInput,
+        amount: new Prisma.Decimal("70"),
+        referenceNumber: "cash-2",
+        idempotencyKey: randomUUID(),
+        allocations: [{ purchaseId: purchase.id, amount: new Prisma.Decimal("70") }],
+      });
+      const paid = [
+        { amount: firstPayment.amount, isReversed: false },
+        { amount: secondPayment.amount, isReversed: false },
+      ];
+      expect(calculateOutstandingAmount(new Prisma.Decimal("100"), paid).toFixed(4)).toBe("0.0000");
+      await reverseSupplierPayment(tx, context, firstPayment.id, "Duplicate cash entry");
+      await reverseSupplierPayment(tx, context, secondPayment.id, "Correcting payment batch");
+      expect(calculateOutstandingAmount(new Prisma.Decimal("100"), [
+        { amount: firstPayment.amount, isReversed: true },
+        { amount: secondPayment.amount, isReversed: true },
+      ]).toFixed(4)).toBe("100.0000");
+
+      await correctReceivedPurchase(tx, context, purchase.id, "Supplier invoice was voided");
+      expect(await tx.purchase.findUniqueOrThrow({
+        where: { id: purchase.id },
+        select: { status: true },
+      })).toEqual({ status: "CORRECTED" });
+      expect(await tx.inventoryBalance.findUniqueOrThrow({
+        where: balanceKey,
+        select: { quantity: true },
+      })).toEqual({ quantity: 0 });
+      expect(await tx.supplierPaymentReversal.count({
+        where: { businessId: fixture.business.id },
+      })).toBe(2);
+      expect(await tx.auditLog.count({
+        where: {
+          businessId: fixture.business.id,
+          entityType: "purchase",
+          action: { in: ["purchases.create", "purchases.submit", "purchases.approve", "purchases.receive", "purchases.correct"] },
+        },
+      })).toBeGreaterThanOrEqual(6);
+      throw new Error("rollback purchasing workflow assertions");
+    })).rejects.toThrow("rollback purchasing workflow assertions");
+  });
+
+  it("isolates suppliers by business, prevents duplicate names, and enforces branch access", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const first = await createFixture();
+    const second = await createFixture();
+    const supplier = await db.supplier.create({
+      data: {
+        businessId: first.business.id,
+        name: "Shared nursery wholesaler",
+        nameNormalized: "shared nursery wholesaler",
+      },
+    });
+    await expect(db.supplier.create({
+      data: {
+        businessId: first.business.id,
+        name: "SHARED NURSERY WHOLESALER",
+        nameNormalized: "shared nursery wholesaler",
+      },
+    })).rejects.toThrow();
+    const otherBusinessSupplier = await db.supplier.create({
+      data: {
+        businessId: second.business.id,
+        name: "Shared nursery wholesaler",
+        nameNormalized: "shared nursery wholesaler",
+      },
+    });
+
+    const context: AuthContext = {
+      userId: first.userId,
+      email: null,
+      businessId: first.business.id,
+      businessName: first.business.name,
+      branchIds: new Set([first.branch.id]),
+      permissions: new Set(["purchases.create"]),
+    };
+    const invalidDraft = {
+      supplierId: otherBusinessSupplier.id,
+      branchId: first.branch.id,
+      supplierInvoiceNumber: `TENANT-${randomUUID()}`,
+      invoiceDate: new Date("2026-12-29T00:00:00.000Z"),
+      dueDate: null,
+      discount: new Prisma.Decimal(0),
+      additionalCharges: new Prisma.Decimal(0),
+      attachmentReference: null,
+      remarks: null,
+      lines: [],
+    };
+    await expect(db.$transaction(async (tx) => {
+      await expect(createPurchaseDraft(tx, context, invalidDraft))
+        .rejects.toThrow(/active supplier/i);
+      await expect(createPurchaseDraft(tx, {
+        ...context,
+        branchIds: new Set(),
+      }, { ...invalidDraft, supplierId: supplier.id }))
+        .rejects.toThrow();
+    })).resolves.toBeUndefined();
   });
 
   it("rolls back an audit entry with its parent business operation", async () => {

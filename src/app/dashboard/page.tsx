@@ -37,9 +37,9 @@ export default async function DashboardPage() {
           </section>
         </div>
         <section className="mt-4 rounded-xl border border-dashed border-stone-300 bg-white p-6">
-          <h2 className="font-semibold text-stone-900">Foundation ready</h2>
+          <h2 className="font-semibold text-stone-900">Business operations ready</h2>
           <p className="mt-2 max-w-2xl text-sm leading-6 text-stone-600">
-            Your catalogue and branch inventory are ready to manage. Use the navigation to review products, stock movements, adjustments, stocktaking, production entries, and low-stock items.
+            Manage your catalogue, branch inventory, suppliers, purchase approvals, stock receipts, and supplier dues from the navigation.
           </p>
         </section>
       </div>

@@ -12,6 +12,11 @@ const navigation = [
   { label: "Stocktaking", href: "/inventory/stocktaking", permission: "inventory.stocktake" },
   { label: "Internal Production", href: "/inventory/production", permission: "inventory.production.create" },
   { label: "Low Stock", href: "/inventory/low-stock", permission: "inventory.view" },
+  { label: "Purchases", href: "/purchasing", permission: "purchases.view" },
+  { label: "New Purchase", href: "/purchasing/new", permission: "purchases.create" },
+  { label: "Suppliers", href: "/purchasing/suppliers", permission: "suppliers.view" },
+  { label: "Supplier Dues", href: "/purchasing/dues", permission: "supplier_payments.view" },
+  { label: "Supplier Payments", href: "/purchasing/payments", permission: "supplier_payments.view" },
 ] as const;
 
 export function AppShell({

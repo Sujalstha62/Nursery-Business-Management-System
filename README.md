@@ -1,6 +1,6 @@
 # The Evergreen Nursery
 
-Phase 1 provides the secure application and database foundation. Phase 2 adds the product catalogue and branch inventory foundation; purchasing, sales, finance, accounting, payroll, and reports remain future phases.
+Phase 1 provides the secure application and database foundation. Phase 2 adds the product catalogue and branch inventory foundation. Phase 3 adds supplier purchasing, receipt, and payable workflows; sales, general accounting, payroll, and reports remain future phases.
 
 ## Foundation included
 
@@ -36,7 +36,17 @@ Uncosted production is not assigned a zero value. To keep the costed stock quant
 
 New inventory tables are not granted direct browser-table access: mutations and reads go through authenticated server actions/queries, with tenant filters, permission checks, branch checks, and transaction-aware audits.
 
-Stock adjustment evidence currently accepts a URL; evidence file uploads are not included. Internal production is posted by a user with `inventory.production.create`; there is no separate production approval permission in this phase. Purchases, sales, returns, transfers, FIFO, external notifications, and offline synchronization remain future work.
+Stock adjustment evidence currently accepts a URL; evidence file uploads are not included. Internal production is posted by a user with `inventory.production.create`; there is no separate production approval permission in this phase. Sales, returns, transfers, FIFO, external notifications, and offline synchronization remain future work.
+
+## Phase 3: Purchasing and Supplier Management
+
+- Business-wide supplier profiles, duplicate-name prevention, inactive supplier safeguards, and branch-scoped purchase history.
+- Purchase workflow: draft → submitted → approved → physically received, with rejection and an audited receipt-correction path. Approval alone never changes inventory or payable balances.
+- Full receipt is supported; partial receipt is deliberately deferred. A full receipt, `PURCHASE_RECEIPT` inventory movements, weighted-average cost updates, payable record, receipt lines, and audit entries are committed in one tenant transaction and guarded against repeat posting.
+- Invoice discount and additional charges are allocated across lines by gross line value using largest-remainder rounding at NPR 0.0001 precision; allocation ties are resolved by purchase-line order. When all merchandise lines are free, charges are divided evenly by line. Allocated line landed totals reconcile exactly to the bill total. The inventory movement unit cost is the allocated line landed total divided by quantity, rounded half-up to four decimals to match the inventory cost ledger.
+- Supplier payments are separate immutable records with full or partial bill allocations. Multiple payments and allocations across multiple bills in the same branch are supported by the service; the screen records payment against one bill at a time. Payment reversals append a reasoned record and restore the allocated payable without deleting payment history.
+- Supplier dues are calculated from immutable receipt-time payables and active payment allocations, not mutable balance totals. Branch filtering respects assigned access; owners can view their consolidated business.
+- Attachment/reference is currently a text reference only; file upload is not included. Draft purchase editing and partial receipt are deferred. Corrections reverse full received quantities and are blocked if active payment allocations remain or on-hand stock cannot be reversed.
 
 ## Environment setup
 
@@ -82,10 +92,13 @@ Migrations are append-only:
 - `prisma/migrations/20261229000001_final_hardening`
 - `prisma/migrations/20261229000002_catalogue_inventory`
 - `prisma/migrations/20261229000003_phase2_remediation`
+- `prisma/migrations/20261229000004_purchasing`
 
 The final migration checks for existing orphan profiles or multiple owners before adding integrity constraints; it raises an error without deleting records if reconciliation is required. Do not edit migrations already applied to an environment. Back up the database before upgrades and resolve any migration precondition errors explicitly.
 
 The catalogue/inventory migration adds tenant-composite product, variant, balance, movement, adjustment, stocktake, production, and cost-history relationships. It also seeds category and permission defaults and configures Supabase Storage for product images. Ensure the standard Supabase `storage` schema and Storage service are enabled before applying it.
+
+The Phase 3 migration adds tenant-composite supplier, purchase, receipt, payable, payment, allocation, reversal, and correction records; immutable-history guards; branch-aware read policies; and granular purchasing permissions for existing and newly created businesses. The migration is append-only. Apply it only to the intended development/test or deployment database after backing it up; do not point validation or tests at production. Partial receipts are not supported by this schema or application.
 
 `DATABASE_URL` and `DIRECT_URL` are server-side credentials. Prisma uses the privileged connection configured there; Prisma queries do **not** automatically receive Supabase RLS protection. Application queries must use authenticated server context and tenant-scoped helpers. RLS is an additional boundary for Supabase client access, not a substitute for server-side Prisma filtering.
 
