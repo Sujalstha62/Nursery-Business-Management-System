@@ -60,6 +60,8 @@ Never prefix server secrets with `NEXT_PUBLIC_`, commit `.env.local`, or send th
 [Convert]::ToBase64String([Security.Cryptography.RandomNumberGenerator]::GetBytes(48))
 ```
 
+If a setup token was committed or shared, treat it as compromised and generate a new token locally. Never reuse an exposed token.
+
 `x-real-ip` is used as the owner-bootstrap rate-limit key. Configure the trusted reverse proxy to overwrite/strip forwarded IP headers; do not trust client-supplied forwarding headers directly at the edge.
 
 ## Database migrations
