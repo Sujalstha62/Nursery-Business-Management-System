@@ -12,7 +12,7 @@ import {
 import { writeAuditLog } from "@/lib/audit";
 import { applyInventoryMovement } from "@/lib/inventory/service";
 import { adjustmentDirectionError } from "@/lib/inventory/adjustments";
-import { InventoryIdempotencyConflictError } from "@/lib/inventory/movement-idempotency";
+import { recordProductionEntry } from "@/lib/inventory/production";
 import { positiveWholeQuantitySchema, wholeQuantitySchema } from "@/lib/inventory/quantity-validation";
 import { withTenantTransaction } from "@/lib/tenant-db";
 
@@ -582,101 +582,18 @@ export async function recordProduction(formData: FormData) {
   const totalBatchCost = parsed.data.totalBatchCost
     ? new Prisma.Decimal(parsed.data.totalBatchCost)
     : null;
-  const unitCost = totalBatchCost
-    ? totalBatchCost.div(new Prisma.Decimal(quantityProduced)).toDecimalPlaces(4, Prisma.Decimal.ROUND_HALF_UP)
-    : undefined;
 
   await withTenantTransaction(context, async (tx) => {
-    const branch = await tx.branch.findFirst({
-      where: {
-        id: parsed.data.branchId,
-        businessId: context.businessId,
-        isActive: true,
-        type: "GROWING",
-      },
-      select: { id: true },
-    });
-    if (!branch) throw new Error("Internal production must be recorded at an active growing branch.");
-    const variant = await tx.productVariant.findFirst({
-      where: {
-        id: parsed.data.variantId,
-        productId: parsed.data.productId,
-        businessId: context.businessId,
-        isActive: true,
-        product: { isActive: true },
-      },
-      select: { id: true },
-    });
-    if (!variant) throw new Error("Active product variant was not found.");
-
-    const entryId = parsed.data.idempotencyKey;
-    const movement = await applyInventoryMovement(tx, context, {
-      branchId: branch.id,
+    await recordProductionEntry(tx, context, {
+      branchId: parsed.data.branchId,
       productId: parsed.data.productId,
-      variantId: variant.id,
-      type: InventoryMovementType.INTERNAL_PRODUCTION,
-      quantityChange: quantityProduced,
-      unitCost,
-      reason: parsed.data.remarks || "Internal production",
-      sourceType: "production_entry",
-      sourceId: entryId,
+      variantId: parsed.data.variantId,
+      quantityProduced,
+      productionDate,
+      totalBatchCost,
+      remarks: parsed.data.remarks,
       idempotencyKey: parsed.data.idempotencyKey,
-      originalAt: productionDate,
     });
-    const existingEntry = await tx.productionEntry.findUnique({
-      where: {
-        businessId_movementId: {
-          businessId: context.businessId,
-          movementId: movement.id,
-        },
-      },
-    });
-    if (existingEntry) {
-      const sameBatchCost = existingEntry.totalBatchCost === null
-        ? totalBatchCost === null
-        : totalBatchCost !== null && existingEntry.totalBatchCost.equals(totalBatchCost);
-      const sameProduction =
-        existingEntry.id === entryId
-        && existingEntry.employeeId === context.userId
-        && existingEntry.branchId === branch.id
-        && existingEntry.productId === parsed.data.productId
-        && existingEntry.variantId === variant.id
-        && existingEntry.quantityProduced === quantityProduced
-        && existingEntry.productionDate.getTime() === productionDate.getTime()
-        && sameBatchCost
-        && existingEntry.costStatus === (totalBatchCost ? "RECORDED" : "UNRECORDED")
-        && existingEntry.remarks === (parsed.data.remarks ?? null);
-      if (!sameProduction) throw new InventoryIdempotencyConflictError();
-      return;
-    }
-    const entry = await tx.productionEntry.create({
-      data: {
-        id: entryId,
-        businessId: context.businessId,
-        branchId: branch.id,
-        productId: parsed.data.productId,
-        variantId: variant.id,
-        employeeId: context.userId,
-        movementId: movement.id,
-        quantityProduced,
-        productionDate,
-        totalBatchCost,
-        unitCost: unitCost ?? null,
-        costStatus: totalBatchCost ? "RECORDED" : "UNRECORDED",
-        remarks: parsed.data.remarks,
-      },
-    });
-    await writeAuditLog(context, {
-      action: "inventory.production.record",
-      entityType: "production_entry",
-      entityId: entry.id,
-      branchId: branch.id,
-      metadata: {
-        quantityProduced: quantityProduced.toString(),
-        costStatus: entry.costStatus,
-        totalBatchCost: totalBatchCost?.toString() ?? null,
-      },
-    }, tx);
   });
   refreshInventory();
 }

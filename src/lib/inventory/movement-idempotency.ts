@@ -31,7 +31,7 @@ type ExistingMovement = Pick<
 
 export class InventoryIdempotencyConflictError extends Error {
   constructor() {
-    super("Idempotency key was already used for a different stock movement.");
+    super("Idempotency key was already used for a different inventory operation.");
     this.name = "InventoryIdempotencyConflictError";
   }
 }

@@ -3,6 +3,7 @@ import { Prisma, PrismaClient } from "@prisma/client";
 import { afterAll, afterEach, describe, expect, it } from "vitest";
 import { writeAuditLog } from "@/lib/audit";
 import { recordVariantPriceChange } from "@/lib/catalogue/price-history";
+import { recordProductionEntry } from "@/lib/inventory/production";
 import { applyInventoryMovement } from "@/lib/inventory/service";
 import { InventoryIdempotencyConflictError } from "@/lib/inventory/movement-idempotency";
 import type { AuthContext } from "@/lib/auth/context";
@@ -355,6 +356,127 @@ describe.skipIf(!enabled)("PostgreSQL security integration", () => {
       })).rejects.toThrow(InventoryIdempotencyConflictError);
       throw new Error("rollback movement replay assertions");
     })).rejects.toThrow("rollback movement replay assertions");
+  });
+
+  it("records production once, accepts exact retries, and rejects changed production details", async () => {
+    if (!db) throw new Error("Database integration tests are disabled.");
+    const fixture = await createFixture();
+    const branch = await db.branch.create({
+      data: { businessId: fixture.business.id, name: "Growing branch", code: "G", type: "GROWING" },
+    });
+    const otherBranch = await db.branch.create({
+      data: { businessId: fixture.business.id, name: "Other growing branch", code: "G2", type: "GROWING" },
+    });
+    const category = await db.productCategory.create({
+      data: { businessId: fixture.business.id, name: `Production category ${randomUUID()}` },
+    });
+    const product = await db.product.create({
+      data: { businessId: fixture.business.id, categoryId: category.id, name: "Produced plant" },
+    });
+    const variants = await Promise.all(["One", "Two"].map((name) => db.productVariant.create({
+      data: {
+        businessId: fixture.business.id,
+        productId: product.id,
+        sku: `production-${randomUUID()}`,
+        name,
+      },
+    })));
+    const otherProduct = await db.product.create({
+      data: { businessId: fixture.business.id, categoryId: category.id, name: "Other plant" },
+    });
+    const otherVariant = await db.productVariant.create({
+      data: {
+        businessId: fixture.business.id,
+        productId: otherProduct.id,
+        sku: `production-${randomUUID()}`,
+        name: "Other",
+      },
+    });
+    const otherActorId = await addAuthProfile(fixture.business.id);
+    const context: AuthContext = {
+      userId: fixture.userId,
+      email: null,
+      businessId: fixture.business.id,
+      businessName: fixture.business.name,
+      branchIds: new Set([branch.id, otherBranch.id]),
+      permissions: new Set(["inventory.production.create"]),
+    };
+    const idempotencyKey = randomUUID();
+    const input = {
+      branchId: branch.id,
+      productId: product.id,
+      variantId: variants[0].id,
+      quantityProduced: 4,
+      productionDate: new Date("2026-12-29T00:00:00.000Z"),
+      totalBatchCost: new Prisma.Decimal(12),
+      remarks: "Propagation batch",
+      idempotencyKey,
+    };
+
+    await expect(db.$transaction(async (tx) => {
+      const first = await recordProductionEntry(tx, context, input);
+      const retry = await recordProductionEntry(tx, context, input);
+      expect(retry.id).toBe(first.id);
+      expect(first.id).toBe(idempotencyKey);
+      expect(retry.movementId).toBe(first.movementId);
+
+      const conflictingRequests = [
+        { ...input, branchId: otherBranch.id },
+        { ...input, productId: otherProduct.id, variantId: otherVariant.id },
+        { ...input, variantId: variants[1].id },
+        { ...input, quantityProduced: 5 },
+        { ...input, productionDate: new Date("2026-12-30T00:00:00.000Z") },
+        { ...input, totalBatchCost: new Prisma.Decimal(13) },
+        { ...input, remarks: "Different batch" },
+      ];
+      for (const changed of conflictingRequests) {
+        await expect(recordProductionEntry(tx, context, changed))
+          .rejects.toThrow(InventoryIdempotencyConflictError);
+      }
+      await expect(recordProductionEntry(tx, { ...context, userId: otherActorId }, input))
+        .rejects.toThrow(InventoryIdempotencyConflictError);
+
+      expect(await tx.productionEntry.count({
+        where: { businessId: fixture.business.id, id: idempotencyKey },
+      })).toBe(1);
+      expect(await tx.inventoryMovement.count({
+        where: { businessId: fixture.business.id, idempotencyKey },
+      })).toBe(1);
+      expect(await tx.variantCostHistory.count({
+        where: {
+          businessId: fixture.business.id,
+          branchId: branch.id,
+          variantId: variants[0].id,
+          sourceType: "production_entry",
+          sourceId: idempotencyKey,
+        },
+      })).toBe(1);
+      expect(await tx.auditLog.count({
+        where: {
+          businessId: fixture.business.id,
+          entityType: "production_entry",
+          entityId: idempotencyKey,
+        },
+      })).toBe(1);
+      expect(await tx.auditLog.count({
+        where: {
+          businessId: fixture.business.id,
+          entityType: "inventory_movement",
+          entityId: first.movementId,
+        },
+      })).toBe(1);
+      expect(await tx.inventoryBalance.findUniqueOrThrow({
+        where: {
+          businessId_branchId_variantId: {
+            businessId: fixture.business.id,
+            branchId: branch.id,
+            variantId: variants[0].id,
+          },
+        },
+        select: { quantity: true },
+      })).toEqual({ quantity: 4 });
+      throw new Error("rollback production idempotency assertions");
+    })).rejects.toThrow("rollback production idempotency assertions");
   });
 
   it("rolls back inventory balance, movement, and audit together", async () => {
